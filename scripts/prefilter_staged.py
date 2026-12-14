@@ -144,8 +144,8 @@ def main() -> None:
             deleted += 1
             continue
 
-        title    = row.get("title",    "")
-        location = row.get("location", "")
+        title    = row.get("title")    or ""
+        location = row.get("location") or ""
         jd_text  = row.get("jd_text",  "") or ""
         ok, reason = pre_filter_relaxed(title, location, jd_text, cfg)
         row["_prefilter_pass"]   = ok

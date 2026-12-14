@@ -281,7 +281,7 @@ def fetch_remoteok(cfg: dict) -> list[dict]:
             out.append({
                 "title":       item.get("position", ""),
                 "company":     item.get("company", ""),
-                "location":    item.get("location", "Worldwide"),
+                "location":    item.get("location") or "Worldwide",
                 "apply_url":   apply_url,
                 "jd_text":     html_to_text(item.get("description", "")),
                 "date_posted": (item.get("date") or "")[:10] or None,
@@ -315,7 +315,7 @@ def fetch_remotive(cfg: dict) -> list[dict]:
             out.append({
                 "title":       item.get("title", ""),
                 "company":     item.get("company_name", ""),
-                "location":    item.get("candidate_required_location", "Remote"),
+                "location":    item.get("candidate_required_location") or "Remote",
                 "apply_url":   apply_url,
                 "jd_text":     html_to_text(item.get("description", "")),
                 "date_posted": (item.get("publication_date") or "")[:10] or None,
@@ -343,7 +343,7 @@ def fetch_greenhouse(slug: str, company: str) -> list[dict]:
         out.append({
             "title":       item.get("title", ""),
             "company":     company,
-            "location":    (item.get("location") or {}).get("name", ""),
+            "location":    (item.get("location") or {}).get("name") or "",
             "apply_url":   item.get("absolute_url", ""),
             "jd_text":     html_to_text(item.get("content", "")),
             "date_posted": (item.get("updated_at") or "")[:10] or None,
@@ -381,7 +381,7 @@ def fetch_lever(slug: str, company: str) -> list[dict]:
         out.append({
             "title":       item.get("text", ""),
             "company":     company,
-            "location":    (item.get("categories") or {}).get("location", ""),
+            "location":    (item.get("categories") or {}).get("location") or "",
             "apply_url":   item.get("hostedUrl", ""),
             "jd_text":     jd,
             "date_posted": _ts_to_date(item.get("createdAt")),
