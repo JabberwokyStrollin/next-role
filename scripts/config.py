@@ -1075,7 +1075,7 @@ GHOSTED_REJECTED_DAYS = 45
 # scoring) and from auto_age_application (which ages *applications*, not jobs).
 # Applied rows are never swept here — they age via auto_age_application instead.
 # See scan_stale_jobs.archive_stale_jobs(), auto-run at the end of every crawl.
-PIPELINE_EXPIRY_DAYS = 45
+PIPELINE_EXPIRY_DAYS = 30
 
 # Rejection-reason SSOT. The key is stored in
 # application_tracker.rejection_reason; the value is the human label shown in

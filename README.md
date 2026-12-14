@@ -60,7 +60,7 @@ Opens `http://localhost:5000/today` — the daily checklist with five
 sections you tick off as you work through them. Opening this page also runs
 three self-cleaning sweeps (no cron needed): application aging (ghosted →
 rejected); **pipeline expiry** — un-applied jobs older than
-`PIPELINE_EXPIRY_DAYS` (45) since they were ingested are auto-archived, so the
+`PIPELINE_EXPIRY_DAYS` (30) since they were ingested are auto-archived, so the
 apply queue never fills with months-old postings (the same expiry sweep also
 runs at the end of every crawl); and a **daily data backup** — an
 at-most-once-per-day snapshot of the gitignored `data/*.json` files into
