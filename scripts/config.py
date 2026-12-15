@@ -909,7 +909,7 @@ NODE_MISSING_MSG = (
 
 # ─── Models ───────────────────────────────────────────────────────────────────
 
-CLAUDE_MODEL      = "claude-sonnet-4-5-20250929"  # JD scoring
+CLAUDE_MODEL      = "claude-sonnet-5-5"           # JD scoring
 CLAUDE_MODEL_FAST = "claude-haiku-4-5-20251001"   # Company research (10x cheaper)
 CL_MODEL          = "claude-sonnet-4-6"           # Cover letters, answer-questions (matches generate_cl.js)
 

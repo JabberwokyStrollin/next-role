@@ -36,7 +36,7 @@ from config import (
 
 
 # Opus 4.7 has deeper salary-band knowledge than the pipeline default
-# (Sonnet 4.5) and matches what the user has been doing manually on Claude.ai.
+# (Sonnet 5.5) and matches what the user has been doing manually on Claude.ai.
 COMP_MODEL = "claude-opus-4-7"
 MAX_TOKENS = 1500
 

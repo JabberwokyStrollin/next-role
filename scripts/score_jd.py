@@ -66,16 +66,25 @@ def score_jd(jd_text: str, title: str | None = None) -> dict:
 
     client = anthropic.Anthropic(api_key=ANTHROPIC_API_KEY)
 
+    # Sonnet 5.5 thinks by default and thinking tokens count toward max_tokens,
+    # so the ceiling has headroom well above the ~300-token JSON reply. Effort
+    # "low" is the recommended level for classification/extraction and keeps
+    # most of that headroom unused. The reply may open with a (empty) thinking
+    # block, so read text blocks by type, never content[0].
     message = client.messages.create(
         model=CLAUDE_MODEL,
-        max_tokens=1000,
+        max_tokens=8000,
+        output_config={"effort": "low"},
         system=_load_rubric(),
         messages=[
             {"role": "user", "content": f"Score this job description:\n\n{jd_text}"}
         ],
     )
 
-    raw = message.content[0].text.strip()
+    if message.stop_reason in ("refusal", "max_tokens"):
+        raise ValueError(f"Claude stopped scoring early (stop_reason={message.stop_reason})")
+
+    raw = "".join(b.text for b in message.content if b.type == "text").strip()
 
     # Strip accidental markdown fences if present
     if raw.startswith("```"):

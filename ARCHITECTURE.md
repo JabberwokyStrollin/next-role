@@ -103,7 +103,7 @@ file.
 | `ANTHROPIC_API_KEY` | `str` | Read from environment; module-level `EnvironmentError` if unset. |
 | `_NODE_FALLBACK_DIRS` | `tuple[Path, ...]` | Standard Windows Node install dirs, searched by `resolve_node` when PATH lookup fails. |
 | `NODE_MISSING_MSG` | `str` | **SSOT** operator-facing message when Node can't be found — used by both `serve.py` and `run.py`. |
-| `CLAUDE_MODEL` | `str` | Sonnet 4.5 model ID — used for JD scoring. |
+| `CLAUDE_MODEL` | `str` | Sonnet 5.5 model ID (`claude-sonnet-5-5`) — used for JD scoring. Was Sonnet 4.5 until that model was retired on 2026-11-30. |
 | `CLAUDE_MODEL_FAST` | `str` | Haiku 4.5 model ID — used for company research (~10× cheaper). |
 | `CL_MODEL` | `str` | Sonnet 4.6 model ID — used for cover letters (`generate_cl.js`) and answer-questions (`answer_questions.py`). |
 | `STACK_KEYWORDS` | `dict[str, int]` | Lowercased keyword → points map, loaded from YAML at import time. |
@@ -848,7 +848,9 @@ computed; writes `seniority_score`, `domain_fit_score`, and `score_notes`
 back to the job record. Also runs standalone as a CLI for re-scoring a JD
 file, an existing pipeline row, or stdin — useful when the rubric changes.
 
-Calls Sonnet (`CLAUDE_MODEL`) with `profile/scoring_rubric.md` as the system
+Calls Sonnet 5.5 (`CLAUDE_MODEL`) at `output_config.effort = "low"` with
+`max_tokens=8000` (headroom for the model's default adaptive thinking, which
+counts toward the limit) and `profile/scoring_rubric.md` as the system
 prompt and the JD as the user message; requires only the two numeric scores
 in the JSON response (`score_notes` defaults to `""` when omitted — it's
 display-only and must not break ingest); clamps the integers to the rubric
@@ -887,7 +889,7 @@ title cap.
   - `jd_text` — raw JD text. Sanitized for surrogate chars before sending.
   - `title` — optional job title. When provided and the cap reduces the score, the function also records `seniority_raw` (the pre-cap value) and `seniority_cap_title` for audit. Pass `None` to skip the cap (e.g. scoring a JD outside the pipeline).
 - **Returns:** `dict` with `seniority_score: int (0..25)`, `domain_fit_score: int (0..20)`, `score_notes: str`. May also include `seniority_raw: int` and `seniority_cap_title: str` if the cap fired.
-- **Raises:** `ValueError` if Claude's response is not parseable JSON or is missing either required numeric score (`seniority_score` / `domain_fit_score`). `score_notes`, `role_exposure`, and `work_model` are optional — missing values default to `""`, `None`, and `None` respectively. Markdown code fences are stripped before parsing.
+- **Raises:** `ValueError` if the call stops with `stop_reason` `refusal` or `max_tokens`, or if Claude's response is not parseable JSON or is missing either required numeric score (`seniority_score` / `domain_fit_score`). `score_notes`, `role_exposure`, and `work_model` are optional — missing values default to `""`, `None`, and `None` respectively. Text is read from every `text` block by type (never `content[0]`, which can be a thinking block). Markdown code fences are stripped before parsing.
 
 #### `update_job_record(job_id: str, scores: dict) -> None`
 Loads the pipeline, finds the row matching `job_id`, writes back
@@ -917,7 +919,7 @@ JSON response against a strict schema, and upserts the result into
 `data/comp_estimates.json` keyed by `job_id`. Output is consumed by the
 `/today` cover-letters surface and the per-job detail page in `serve.py`.
 
-Uses Opus 4.7 (not the pipeline default Sonnet 4.5) because Opus has deeper
+Uses Opus 4.7 (not the pipeline default Sonnet 5.5) because Opus has deeper
 salary-band knowledge and matches the user's prior manual workflow on
 claude.ai. One job per invocation by design — this is not a batch tool.
 
@@ -2593,7 +2595,7 @@ JSON response against a strict schema, and upserts the result into
 `data/comp_estimates.json` keyed by `job_id`. Output is consumed by the
 `/today` cover-letters surface and the per-job detail page in `serve.py`.
 
-Uses Opus 4.7 (not the pipeline default Sonnet 4.5) because Opus has deeper
+Uses Opus 4.7 (not the pipeline default Sonnet 5.5) because Opus has deeper
 salary-band knowledge and matches the user's prior manual workflow on
 claude.ai. One job per invocation by design — this is not a batch tool.
 
@@ -2968,7 +2970,7 @@ every 10 jobs so a `Ctrl+C` mid-run doesn't lose completed work.
 | Name | Purpose |
 |---|---|
 | `CHECKPOINT_EVERY` | 10 — flush partial progress to disk every N jobs. |
-| `EST_COST_PER_CALL` | Cost estimate (~$0.013) for Sonnet 4.5 — `3500 input × $3/M + 150 output × $15/M`. Used to print the projected bill in `--dry-run`. |
+| `EST_COST_PER_CALL` | Cost estimate (~$0.010) for Sonnet 5.5 — `3500 input × $2/M + 300 output × $10/M`. Used to print the projected bill in `--dry-run`. |
 
 ### Functions
 

@@ -42,9 +42,10 @@ from score_jd import score_jd
 
 CHECKPOINT_EVERY = 10
 
-# Per-call cost estimate for Claude Sonnet 4.5 (input $3/M, output $15/M).
-# Assumes ~3500 input tokens (rubric + JD) and ~150 output tokens.
-EST_COST_PER_CALL = 3500 * 3.0 / 1_000_000 + 150 * 15.0 / 1_000_000  # ~$0.013
+# Per-call cost estimate for Claude Sonnet 5.5 (input $2/M, output $10/M).
+# Assumes ~3500 input tokens (rubric + JD) and ~300 output tokens (measured
+# 2026-12-15 at effort "low").
+EST_COST_PER_CALL = 3500 * 2.0 / 1_000_000 + 300 * 10.0 / 1_000_000  # ~$0.010
 
 
 def select_jobs(jobs: list, include_applied: bool) -> list:
@@ -100,7 +101,7 @@ def main() -> int:
     if not args.stack_only:
         est = len(selected) * EST_COST_PER_CALL
         print(f"Estimated Claude cost: ~${est:.2f} "
-              f"(@ ~${EST_COST_PER_CALL:.3f}/call, Sonnet 4.5).")
+              f"(@ ~${EST_COST_PER_CALL:.3f}/call, Sonnet 5.5).")
     if args.dry_run:
         print("\nDry run — no writes, no API calls.")
         return 0
