@@ -38,6 +38,7 @@ import sys
 import uuid
 from datetime import datetime, timedelta, timezone
 from email.header import decode_header, make_header
+from email.utils import parsedate_to_datetime
 from pathlib import Path
 
 import requests
@@ -126,6 +127,24 @@ def _decode_subject(raw: str | None) -> str:
         return str(make_header(decode_header(raw)))
     except Exception:
         return raw
+
+
+def _alert_received_at(raw_date: str | None) -> str | None:
+    """The alert email's ``Date`` header as an ISO UTC timestamp, or None when
+    it is missing or unparseable. This is when LinkedIn sent the alert -- the
+    closest signal we have to the posting's age, since alert emails carry no
+    posting date. Distinct from ``fetched_at`` (when we harvested it)."""
+    if not raw_date:
+        return None
+    try:
+        dt = parsedate_to_datetime(raw_date)
+    except (TypeError, ValueError, IndexError):
+        return None
+    if dt is None:
+        return None
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    return dt.astimezone(timezone.utc).isoformat(timespec="seconds")
 
 
 def _extract_html(msg: email.message.Message) -> str:
@@ -241,10 +260,13 @@ def _fetch_jd_text(url: str) -> tuple[str, bool, str]:
     """
     Best-effort GET of the apply URL; extract JD text if the page is plain HTML.
 
-    Returns (text, ok, reason). reason ∈ {ok, auth_wall, expired, http_error,
-    exception, short} so callers can show a specific message instead of a
-    generic failure. "expired" means LinkedIn redirected the /jobs/view/<id>/
-    URL to a similar-jobs search page (typical for closed postings).
+    Returns (text, ok, reason). reason ∈ {ok, auth_wall, expired, not_found,
+    rate_limited, http_error, exception, short} so callers can show a specific
+    message instead of a generic failure. "expired" means LinkedIn redirected
+    the /jobs/view/<id>/ URL to a similar-jobs search page (typical for closed
+    postings). "not_found" is a 404/410 -- LinkedIn's other way of answering for
+    a removed posting. "rate_limited" is a 429, which says nothing about the job
+    -- LinkedIn is throttling us. "http_error" is any other non-200.
 
     Each call appends a diagnostic record to data/jd_fetch_log.jsonl so
     failure modes can be told apart after the fact.
@@ -270,8 +292,14 @@ def _fetch_jd_text(url: str) -> tuple[str, bool, str]:
     }
 
     if resp.status_code != 200:
-        _log_jd_fetch({**base, "reason": "http_error"})
-        return "", False, "http_error"
+        if resp.status_code in (404, 410):
+            reason = "not_found"
+        elif resp.status_code == 429:
+            reason = "rate_limited"
+        else:
+            reason = "http_error"
+        _log_jd_fetch({**base, "reason": reason})
+        return "", False, reason
 
     # Detect login-wall redirects:
     #   /uas/login              — classic auth wall
@@ -477,6 +505,10 @@ def fetch_via_imap(dry_run: bool = False, window_days: int | None = None) -> int
 
     new_jobs        = []
     new_message_ids = set()
+    # Message-ID -> received date for every alert in the window, harvested or
+    # not. The header peek already asks for DATE, so this is free, and it lets
+    # rows staged before alert_received_at existed pick up their date below.
+    dates_by_mid: dict[str, str] = {}
 
     for sender in senders:
         typ, data = M.search(None, "SINCE", since, "FROM", f'"{sender}"')
@@ -496,7 +528,11 @@ def fetch_via_imap(dry_run: bool = False, window_days: int | None = None) -> int
                 raw_hdr = headers.get(uid)
                 if not raw_hdr:
                     continue
-                mid = (email.message_from_bytes(raw_hdr).get("Message-ID") or "").strip()
+                hdr = email.message_from_bytes(raw_hdr)
+                mid = (hdr.get("Message-ID") or "").strip()
+                received = _alert_received_at(hdr.get("Date"))
+                if mid and received:
+                    dates_by_mid[mid] = received
                 if mid and mid in seen:
                     continue
                 pending.append(uid)
@@ -516,6 +552,7 @@ def fetch_via_imap(dry_run: bool = False, window_days: int | None = None) -> int
                 continue
 
             subject       = _decode_subject(msg.get("Subject"))
+            received      = _alert_received_at(msg.get("Date"))
             jobs_in_email = parse_linkedin_alert(html)
             kept = 0
             for j in jobs_in_email:
@@ -527,6 +564,7 @@ def fetch_via_imap(dry_run: bool = False, window_days: int | None = None) -> int
                     "staging_id":         uuid.uuid4().hex[:12],
                     "source_message_id":  mid,
                     "source_subject":     subject,
+                    "alert_received_at":  received,
                     "fetched_at":         datetime.now(timezone.utc).isoformat(timespec="seconds"),
                 })
                 new_jobs.append(j)
@@ -548,8 +586,12 @@ def fetch_via_imap(dry_run: bool = False, window_days: int | None = None) -> int
     except Exception:
         pass
 
+    n_backfilled = _backfill_alert_dates(staged, dates_by_mid)
+    if n_backfilled:
+        print(f"  Backfilled alert date on {n_backfilled} staged row(s)")
+
     if not dry_run:
-        if new_jobs:
+        if new_jobs or n_backfilled:
             staged.extend(new_jobs)
             save_staged(staged)
         if new_message_ids:
@@ -557,6 +599,22 @@ def fetch_via_imap(dry_run: bool = False, window_days: int | None = None) -> int
 
     print(f"FETCHED: {len(new_jobs)}")
     return len(new_jobs)
+
+
+def _backfill_alert_dates(rows: list[dict], dates_by_mid: dict[str, str]) -> int:
+    """Set ``alert_received_at`` on staged rows that lack it, from their
+    ``source_message_id``. Only alerts still inside the fetch window can be
+    resolved; older rows keep no value and the UI falls back to ``fetched_at``.
+    Mutates ``rows`` in place; returns how many were filled."""
+    n = 0
+    for r in rows:
+        if r.get("alert_received_at"):
+            continue
+        got = dates_by_mid.get((r.get("source_message_id") or "").strip())
+        if got:
+            r["alert_received_at"] = got
+            n += 1
+    return n
 
 
 def reset_seen_state() -> tuple[int, int]:
@@ -617,8 +675,9 @@ def fetch_from_sample(path: Path, dry_run: bool = False) -> int:
         print("ERROR: sample has no HTML body")
         sys.exit(2)
 
-    subject = _decode_subject(msg.get("Subject"))
-    parsed  = parse_linkedin_alert(html)
+    subject  = _decode_subject(msg.get("Subject"))
+    received = _alert_received_at(msg.get("Date"))
+    parsed   = parse_linkedin_alert(html)
 
     staged      = load_staged()
     staged_ids  = {s.get("linkedin_job_id") for s in staged if s.get("linkedin_job_id")}
@@ -634,6 +693,7 @@ def fetch_from_sample(path: Path, dry_run: bool = False) -> int:
             "staging_id":         uuid.uuid4().hex[:12],
             "source_message_id":  mid,
             "source_subject":     subject,
+            "alert_received_at":  received,
             "fetched_at":         datetime.now(timezone.utc).isoformat(timespec="seconds"),
         })
         new_jobs.append(j)

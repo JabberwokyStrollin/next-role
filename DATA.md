@@ -807,6 +807,7 @@ either ingests them (which removes them) or discards them.
 | `apply_url` | URL string | parsed + normalized | Normalized via `_normalize_linkedin_url`: `/comm/` stripped + query string dropped. |
 | `source_message_id` | string | RFC 822 | The originating email's Message-ID. |
 | `source_subject` | string | RFC 822 | The originating email's Subject. |
+| `alert_received_at` | ISO datetime (UTC) / `null` | RFC 822 `Date` | When LinkedIn sent the alert email — the closest available signal to posting age, since alerts carry no posting date. Set on new rows by `linkedin_fetch`; backfilled onto older rows by any later IMAP fetch while their alert is still inside `FETCH_WINDOW_DAYS`. Missing on rows whose alert left the window first; the UI then shows `fetched_at` as "on or before". |
 | `fetched_at` | ISO datetime | client clock | When this row was staged. |
 | `jd_text` | string | optional | Populated by per-row Fetch JD; `""` or missing otherwise. |
 | `_prefilter_pass` | bool | optional | Set by `prefilter_staged.py`. |
@@ -825,6 +826,7 @@ either ingests them (which removes them) or discards them.
     "apply_url":         "https://www.linkedin.com/jobs/view/4391889341/",
     "source_message_id": "<100477128.13855672.1776019839555@lor1-app126432.prod.linkedin.com>",
     "source_subject":    "Principal Engineer, Product Development at Wavelo and 4 other roles",
+    "alert_received_at": "2026-05-09T14:02:11+00:00",
     "fetched_at":        "2026-05-10T01:35:00+00:00",
     "_prefilter_pass":   true,
     "_prefilter_reason": "title+location ok (no JD yet)"
@@ -1276,7 +1278,7 @@ postings from genuinely-short JD bodies without re-fetching.
 | `proxy_unverified` | object | optional | Set in `discover_boards_from_careers.py` only — present here for shared logging. Ignored in this file. |
 | `exc_type` | string | only on `reason=exception` | Python exception class name. |
 | `exc_msg` | string | only on `reason=exception` | First 200 chars of the exception message. |
-| `reason` | enum | ✅ | `ok`, `auth_wall`, `expired`, `http_error`, `exception`, `short`. See below. |
+| `reason` | enum | ✅ | `ok`, `auth_wall`, `expired`, `not_found`, `rate_limited`, `http_error`, `exception`, `short`. See below. Rows written before 2026-12-16 record every non-200 as `http_error`; use `status` to tell them apart. |
 
 ### Reason values
 
@@ -1285,7 +1287,9 @@ postings from genuinely-short JD bodies without re-fetching.
 | `ok` | JD fetched successfully and is ≥ 200 chars. |
 | `auth_wall` | LinkedIn redirected to `/uas/login`, `login?session_redirect`, or `/ssr-login/passwordless-email-login`. Usually means IP-throttled — retry later. |
 | `expired` | Resolved URL no longer contains `/jobs/view/` — LinkedIn redirected to a similar-jobs landing page (e.g. `?trk=expired_jd_redirect`). Posting is dead. |
-| `http_error` | Non-200 response. |
+| `not_found` | HTTP 404 or 410. LinkedIn's other answer for a removed posting — most likely closed, though one URL in the log did later load. |
+| `rate_limited` | HTTP 429. LinkedIn is throttling us; says nothing about the job. Back off before fetching again. |
+| `http_error` | Any other non-200 response. |
 | `exception` | `requests.get` threw (timeout, DNS, TLS, etc.). |
 | `short` | Got 200 OK but post-strip text is < `MIN_JD_LENGTH`. |
 

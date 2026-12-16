@@ -1107,6 +1107,33 @@ def parse_resume_snippets() -> dict:
 _SCRIPTS_ON_PATH = False
 
 
+def staged_alert_age(row: dict) -> tuple[str, int, bool] | None:
+    """When the LinkedIn alert behind a staged row arrived, as
+    ``(YYYY-MM-DD, days_ago, exact)``. Prefers ``alert_received_at`` (the email's
+    Date header). Rows staged before that field existed, whose alert has since
+    left the IMAP window, fall back to ``fetched_at`` with ``exact=False`` -- the
+    alert arrived on or before that day. None when neither is parseable."""
+    for key, exact in (("alert_received_at", True), ("fetched_at", False)):
+        day = (row.get(key) or "")[:10]
+        try:
+            return day, days_since_iso(day), exact
+        except ValueError:
+            continue
+    return None
+
+
+def staged_alert_label(row: dict) -> str:
+    """Human label for staged_alert_age, e.g. 'Alert received Dec 14 (2d ago)'."""
+    age = staged_alert_age(row)
+    if not age:
+        return ""
+    day, days, exact = age
+    pretty = date.fromisoformat(day).strftime("%b %d").replace(" 0", " ")
+    when   = "today" if days == 0 else f"{days}d ago"
+    prefix = "Alert received" if exact else "Alert received on or before"
+    return f"{prefix} {pretty} ({when})"
+
+
 def fetch_jd_for_staged(staging_id: str) -> tuple[bool, str]:
     """
     On-demand single-URL JD fetch for one staged row. Updates the row's
@@ -1149,6 +1176,18 @@ def fetch_jd_for_staged(staging_id: str) -> tuple[bool, str]:
         )
     if reason == "short":
         return False, "Page loaded but JD body was too short to use. Paste manually."
+    if reason == "not_found":
+        age = staged_alert_age(target)
+        aged = f" The alert is {age[1]} days old." if age and age[1] else ""
+        return False, (
+            "LinkedIn says this posting doesn't exist (404). It's most likely "
+            f"closed.{aged} Open the apply URL to confirm, then discard the row."
+        )
+    if reason == "rate_limited":
+        return False, (
+            "LinkedIn is rate-limiting us (429). This doesn't mean the job is "
+            "closed. Wait a while before fetching again, or paste the JD manually."
+        )
     if reason == "http_error":
         return False, "HTTP error from LinkedIn. Try again, or paste manually."
     if reason == "exception":
@@ -1309,6 +1348,7 @@ STYLE = """
   .staged-form textarea { min-height: 90px; }
   .staged-actions { display: flex; align-items: center; gap: 8px;
                     margin-top: 10px; flex-wrap: wrap; }
+  .staged-alert-date { color: #666; font-size: 11px; margin-left: 8px; }
   .staged-source  { color: #888; font-size: 11px; margin-left: auto;
                     overflow: hidden; text-overflow: ellipsis;
                     white-space: nowrap; max-width: 50%; }
@@ -3979,6 +4019,9 @@ def render_staged_row(row: dict, view: str = "default") -> str:
     subject   = esc(row.get("source_subject", ""))[:120]
     jd_text   = row.get("jd_text", "") or ""
 
+    alert_label = esc(staged_alert_label(row))
+    alert_badge = f'<span class="staged-alert-date">{alert_label}</span>' if alert_label else ""
+
     pf_pass   = row.get("_prefilter_pass")
     pf_reason = esc(str(row.get("_prefilter_reason", "")))[:80]
     if pf_pass is True:
@@ -4012,7 +4055,7 @@ def render_staged_row(row: dict, view: str = "default") -> str:
       <form method="POST" action="/today/linkedin/ingest" class="staged-form">
         <input type="hidden" name="staging_id" value="{sid}">
         <input type="hidden" name="view" value="{esc(view)}">
-        <div class="staged-row-head">{pf_badge}</div>
+        <div class="staged-row-head">{pf_badge}{alert_badge}</div>
         <div class="staged-grid">
           <div>
             <label>Company</label>
