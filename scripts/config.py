@@ -909,7 +909,7 @@ NODE_MISSING_MSG = (
 
 # ─── Models ───────────────────────────────────────────────────────────────────
 
-CLAUDE_MODEL      = "claude-sonnet-4-5-20250929"  # JD scoring
+CLAUDE_MODEL      = "claude-sonnet-5-5"           # JD scoring
 CLAUDE_MODEL_FAST = "claude-haiku-4-5-20251001"   # Company research (10x cheaper)
 CL_MODEL          = "claude-sonnet-4-6"           # Cover letters, answer-questions (matches generate_cl.js)
 
@@ -1075,7 +1075,7 @@ GHOSTED_REJECTED_DAYS = 45
 # scoring) and from auto_age_application (which ages *applications*, not jobs).
 # Applied rows are never swept here — they age via auto_age_application instead.
 # See scan_stale_jobs.archive_stale_jobs(), auto-run at the end of every crawl.
-PIPELINE_EXPIRY_DAYS = 45
+PIPELINE_EXPIRY_DAYS = 30
 
 # Rejection-reason SSOT. The key is stored in
 # application_tracker.rejection_reason; the value is the human label shown in
@@ -1151,6 +1151,20 @@ DAILY_APPLICATION_GOAL = (
 # drills.json completed_at == today()). Default 1 — drills are deliberate,
 # low-volume practice, unlike applications. serve.py reads the constant.
 DAILY_DRILL_GOAL = 1
+
+# ─── Study drills: daily Algorithm + Interview sections on /today ─────────────
+#
+# Two reference docs in profile/ are the question banks; scripts/study_drills.py
+# parses them (one `## N. Title` heading per item), picks today's item and
+# records completions. Each section auto-earns its /today checkmark at its goal,
+# exactly like DAILY_DRILL_GOAL. The banks are the operator's files — edit them
+# to add or reword items; numbering is the identity, so don't renumber lightly.
+ALGORITHM_REFERENCE_PATH = PROFILE_DIR / "algorithm_reference.md"
+BEHAVIORAL_REFERENCE_PATH = PROFILE_DIR / "behavioral_reference.md"
+ALGORITHM_DRILLS_PATH    = DATA_DIR / "algorithm_drills.json"
+INTERVIEW_DRILLS_PATH    = DATA_DIR / "interview_drills.json"
+DAILY_ALGORITHM_GOAL     = 1
+DAILY_INTERVIEW_GOAL     = 1
 
 # Inbox scanner look-back window (days). scripts/inbox_scan.py scans INBOX
 # messages received within this many days of the scan, regardless of read

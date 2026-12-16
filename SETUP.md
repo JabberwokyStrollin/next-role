@@ -80,6 +80,8 @@ Edit these files in `profile/`:
 | `cover_letter_rules.md` | Now only read for its **Locked Visa / Work Authorization Paragraphs** section (appended after the signature for CA/IE roles). The tone/structure sections no longer drive generation. |
 | `scoring_rubric.md` | Claude system prompt for JD scoring — your seniority and domain criteria, plus the gov-screen role-exposure classification. |
 | `stack_keywords.yaml` | Keyword weights for mechanical stack scoring **and** the crawl pre-filter. |
+| `algorithm_reference.md` | Question bank for the `/today` **Algorithm drill**: one `## N. Title` section per pattern, each with a `**Problem.**` paragraph and cues, then `### Java` / `### Python` fenced reference solutions, then complexity and gotchas. Missing = the section shows a notice. |
+| `behavioral_reference.md` | Question bank for the `/today` **Interview drill**: one `## N. <question>` section per question with its model answer. `[CONFIRM: …]`, `[FROM JD: …]` and `STATUS: NEEDS STORY` markers are highlighted on screen. |
 | `drill_focus_<language>.md` | **Optional.** Aims code-drill generation at one upcoming interview (domains, question style, gotchas to use as twists). One per language — `drill_focus_java.md`, `drill_focus_python.md`. Absent = untargeted drills. See *Code drills* below. |
 
 > **profile/ is gitignored.** Your resume and personal scoring criteria
@@ -161,11 +163,11 @@ applications/
 
 ### Resume tips
 
-- The user's active resume in `profile/resume.md` is country-specific
-  (Canada vs Ireland variant). Keep the inactive variant separately and
-  swap it in when you change target market. (If you enable US roles — see
-  §6 — you can keep a US variant the same way; there's no automatic
-  per-country resume switching.)
+- `profile/resume.md` holds the active resume variant (currently US-remote;
+  the old Canada variant is kept as `profile/resume.canada.md.bak`). There's
+  no automatic per-country resume switching — swap the file when you change
+  target market. Its `## Key Differentiators` and `## Accuracy Constraints`
+  sections aren't on the delivered .docx; keep them when re-syncing.
 - `serve.py /resume` parses Experience and Education sections out of
   `resume.md` for the copy-paste snippet builder — keep the section
   headings (`## Experience`, `## Education`) and the date-range format
@@ -350,7 +352,7 @@ pre-filter (run before any Claude call) and the aggregator queries:
 | Key | Purpose |
 |---|---|
 | `seniority_titles` | List of terms; the job title must contain at least one. |
-| `title_exclude` | List of terms; reject the title if any appears as a whole word (filters pre-sales / customer-success roles that slip past `architect` / `lead`). Whole-word match is letter-boundary-aware, so `intern` blocks `"Software Intern"` but not `"... International"`; multi-word terms like `solutions architect` work too. Variants that share a prefix need separate entries — e.g. list both `intern` and `internship`. |
+| `title_exclude` | List of terms; reject the title if any appears as a whole word (filters pre-sales / customer-success roles that slip past `architect` / `lead`, and management titles such as `director` and `vice president` that slip past `senior`). Whole-word match is letter-boundary-aware, so `intern` blocks `"Software Intern"` but not `"... International"`; multi-word terms like `solutions architect` work too. Variants that share a prefix need separate entries — e.g. list both `intern` and `internship`. |
 | `location_allow` | List of regions; the location must contain at least one (or `remote`). This is the *positive* allowlist (first gate) and now includes US/region tokens (`united states`, `usa`, `north america`, `worldwide`, `anywhere`) so US-eligible remote roles aren't dropped before the US gate. A separate code-level gate (`config.location_passes`, driven by `TARGET_COUNTRIES`) then subtracts US rows when US is disabled or not remote — see "Targeting the US" below. |
 | `aggregator_tags` | List of tag groups for the RemoteOK API. Each top-level item is one API call; tags within an inner list are AND-filtered (e.g. `- [kafka, java]`). For one-or-the-other alternates (technologies that don't co-occur), write them as separate items. |
 | `aggregator_keywords` | List of Remotive full-text search queries. Each item is one query string (e.g. `- kafka flink java`). |
