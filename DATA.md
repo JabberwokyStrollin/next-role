@@ -1278,6 +1278,7 @@ postings from genuinely-short JD bodies without re-fetching.
 | `proxy_unverified` | object | optional | Set in `discover_boards_from_careers.py` only — present here for shared logging. Ignored in this file. |
 | `exc_type` | string | only on `reason=exception` | Python exception class name. |
 | `exc_msg` | string | only on `reason=exception` | First 200 chars of the exception message. |
+| `retry_after` | string / `null` | only on `reason=rate_limited` | LinkedIn's `Retry-After` response header, verbatim (`null` when absent). Logged to tune `serve.LINKEDIN_429_COOLDOWN_SECONDS`. |
 | `reason` | enum | ✅ | `ok`, `auth_wall`, `expired`, `not_found`, `rate_limited`, `http_error`, `exception`, `short`. See below. Rows written before 2026-12-16 record every non-200 as `http_error`; use `status` to tell them apart. |
 
 ### Reason values

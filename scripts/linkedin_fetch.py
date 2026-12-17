@@ -298,7 +298,12 @@ def _fetch_jd_text(url: str) -> tuple[str, bool, str]:
             reason = "rate_limited"
         else:
             reason = "http_error"
-        _log_jd_fetch({**base, "reason": reason})
+        record = {**base, "reason": reason}
+        if reason == "rate_limited":
+            # Logged so serve.LINKEDIN_429_COOLDOWN_SECONDS can be tuned against
+            # what LinkedIn actually asks for (None when it sends no header).
+            record["retry_after"] = resp.headers.get("Retry-After")
+        _log_jd_fetch(record)
         return "", False, reason
 
     # Detect login-wall redirects:

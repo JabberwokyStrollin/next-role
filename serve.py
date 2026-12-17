@@ -1107,6 +1107,25 @@ def parse_resume_snippets() -> dict:
 _SCRIPTS_ON_PATH = False
 
 
+# After LinkedIn answers a JD fetch with 429, every Fetch JD button is greyed
+# out with a countdown for this long, and the server refuses fetches until it
+# expires. Re-clicking during a throttle is what kept restarting it: in the
+# fetch log every 429 streak cleared within 1-3 minutes once requests stopped,
+# while 9 of 40 fetches were same-URL retries inside 60s. In-memory on purpose
+# -- a server restart takes longer than the cooldown anyway.
+LINKEDIN_429_COOLDOWN_SECONDS = 180
+_linkedin_cooldown_until = 0.0  # time.time() deadline; 0 = no cooldown
+
+
+def linkedin_cooldown_remaining() -> int:
+    """Whole seconds left on the post-429 Fetch JD cooldown; 0 when none."""
+    return max(0, int(_linkedin_cooldown_until - time.time() + 0.999))
+
+
+def _fmt_countdown(seconds: int) -> str:
+    return f"{seconds // 60}:{seconds % 60:02d}"
+
+
 def staged_alert_age(row: dict) -> tuple[str, int, bool] | None:
     """When the LinkedIn alert behind a staged row arrived, as
     ``(YYYY-MM-DD, days_ago, exact)``. Prefers ``alert_received_at`` (the email's
@@ -1152,6 +1171,15 @@ def fetch_jd_for_staged(staging_id: str) -> tuple[bool, str]:
     if not url:
         return False, "Row has no apply URL."
 
+    # Refuse during the post-429 cooldown without touching LinkedIn. The button
+    # is greyed out, but a tab rendered before the 429 can still submit.
+    left = linkedin_cooldown_remaining()
+    if left:
+        return False, (
+            f"LinkedIn is still rate-limiting. Fetch JD unlocks in "
+            f"{_fmt_countdown(left)}; paste the JD manually if you need it now."
+        )
+
     global _SCRIPTS_ON_PATH
     if not _SCRIPTS_ON_PATH:
         sys.path.insert(0, str(SCRIPTS))
@@ -1184,9 +1212,13 @@ def fetch_jd_for_staged(staging_id: str) -> tuple[bool, str]:
             f"closed.{aged} Open the apply URL to confirm, then discard the row."
         )
     if reason == "rate_limited":
+        global _linkedin_cooldown_until
+        _linkedin_cooldown_until = time.time() + LINKEDIN_429_COOLDOWN_SECONDS
         return False, (
             "LinkedIn is rate-limiting us (429). This doesn't mean the job is "
-            "closed. Wait a while before fetching again, or paste the JD manually."
+            f"closed. Fetch JD is paused for {_fmt_countdown(LINKEDIN_429_COOLDOWN_SECONDS)}; "
+            "the buttons count down and unlock on their own. Paste the JD "
+            "manually if you need it sooner."
         )
     if reason == "http_error":
         return False, "HTTP error from LinkedIn. Try again, or paste manually."
@@ -1376,6 +1408,8 @@ STYLE = """
                     border-radius: 4px; cursor: pointer; font-family: inherit; }
   .btn-mini:hover { background: #e8e8e6; }
   .btn-mini[disabled] { opacity: 0.5; cursor: wait; }
+  .btn-mini.fetch-cooldown[disabled] { cursor: not-allowed;
+                    font-variant-numeric: tabular-nums; }
   .cl-list        { margin-top: 10px; }
   .cl-row         { background: #fafaf8; border: 0.5px solid rgba(0,0,0,0.1);
                     border-radius: 8px; padding: 12px 14px; margin-bottom: 10px; }
@@ -3998,9 +4032,38 @@ def render_linkedin_body(view: str = "default") -> str:
     f.addEventListener('submit', function () {
       var btns = f.querySelectorAll('button');
       setTimeout(function () { btns.forEach(function (b) { b.disabled = true; }); }, 0);
-      setTimeout(function () { btns.forEach(function (b) { b.disabled = false; }); }, 3000);
+      setTimeout(function () {
+        btns.forEach(function (b) {
+          // A button still counting down a 429 cooldown stays locked.
+          if (!b.hasAttribute('data-cooldown')) { b.disabled = false; }
+        });
+      }, 3000);
     });
   });
+
+  // Post-429 cooldown: tick each greyed-out Fetch JD button down to zero, then
+  // unlock it. One shared deadline, computed from seconds-remaining at load.
+  var cds = document.querySelectorAll('button[data-cooldown]');
+  if (cds.length) {
+    var deadline = Date.now() + parseInt(cds[0].getAttribute('data-cooldown'), 10) * 1000;
+    var tick = function () {
+      var left = Math.max(0, Math.ceil((deadline - Date.now()) / 1000));
+      cds.forEach(function (b) {
+        if (left > 0) {
+          b.textContent = 'Fetch JD (' + Math.floor(left / 60) + ':' +
+                          String(left % 60).padStart(2, '0') + ')';
+        } else {
+          b.textContent = 'Fetch JD';
+          b.removeAttribute('data-cooldown');
+          b.classList.remove('fetch-cooldown');
+          b.disabled = false;
+          b.removeAttribute('title');
+        }
+      });
+      if (left > 0) { setTimeout(tick, 1000); }
+    };
+    tick();
+  }
 })();
 </script>
 """)
@@ -4044,11 +4107,24 @@ def render_staged_row(row: dict, view: str = "default") -> str:
             f'<textarea name="jd_text" rows="6" '
             f'placeholder="Paste JD here, or click Fetch JD. {MIN_JD_LENGTH}+ chars required."></textarea>'
         )
-        fetch_jd_btn = (
-            '<button class="btn-mini" type="submit" '
-            'formaction="/today/linkedin/fetchjd" '
-            'formnovalidate>Fetch JD</button>'
-        )
+        left = linkedin_cooldown_remaining()
+        if left:
+            # Greyed out with a live countdown; the page script re-enables it
+            # at zero. data-cooldown carries seconds REMAINING, not a deadline,
+            # so the browser's clock never has to agree with the server's.
+            fetch_jd_btn = (
+                '<button class="btn-mini fetch-cooldown" type="submit" '
+                'formaction="/today/linkedin/fetchjd" formnovalidate disabled '
+                f'data-cooldown="{left}" '
+                'title="LinkedIn rate-limited the last fetch (429)">'
+                f'Fetch JD ({_fmt_countdown(left)})</button>'
+            )
+        else:
+            fetch_jd_btn = (
+                '<button class="btn-mini" type="submit" '
+                'formaction="/today/linkedin/fetchjd" '
+                'formnovalidate>Fetch JD</button>'
+            )
 
     return f"""
     <div class="staged-row" id="row-{sid}">
