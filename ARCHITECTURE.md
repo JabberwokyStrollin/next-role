@@ -1635,14 +1635,19 @@ and `algorithm_drills` / `interview_drills` (via `STUDY_SECTION_KINDS`) once
 `DAILY_INTERVIEW_GOAL`. A manual toggle still forces any of them done early. Used by `daily_checklist_page`
 for the badge, the done-count/progress bar, and the first-undone auto-open.
 
-#### `LINKEDIN_429_COOLDOWN_SECONDS` / `linkedin_cooldown_remaining() -> int` / `_fmt_countdown(seconds) -> str`
-Post-429 Fetch JD cooldown (180 s). When `fetch_jd_for_staged` gets
-`rate_limited` it sets the module-level `_linkedin_cooldown_until`
-deadline; `linkedin_cooldown_remaining` returns whole seconds left (0 when
-none). While it is non-zero, `fetch_jd_for_staged` refuses without touching
-LinkedIn and `render_staged_row` renders every Fetch JD button disabled with a
-`m:ss` countdown. The countdown script in `render_linkedin_body` ticks the
-buttons and re-enables them at zero; it reads seconds *remaining*
+#### `LINKEDIN_429_COOLDOWN_SECONDS` / `linkedin_cooldown_remaining(staging_id) -> int` / `_fmt_countdown(seconds) -> str`
+**Per-row** post-429 Fetch JD cooldown (60 s). When `fetch_jd_for_staged` gets
+`rate_limited` it records a deadline for that `staging_id` in the module-level
+`_linkedin_cooldowns` dict; `linkedin_cooldown_remaining(staging_id)` returns
+whole seconds left for that row (0 when none; expired entries are dropped on
+read). While it is non-zero, `fetch_jd_for_staged` refuses that row without
+touching LinkedIn and `render_staged_row` renders that row's Fetch JD button
+disabled with a `m:ss` countdown. Other rows are unaffected: the fetch log shows
+a 429 is a sporadic refusal, not a block (a different job fetched within 60 s of
+a 429 was answered 8 of 10 times), so a global lockout — the first version, 180 s
+— blocked fetches that would mostly have worked. The countdown script in
+`render_linkedin_body` ticks each button on its own deadline and re-enables it
+at zero; it reads seconds *remaining*
 (`data-cooldown`), not a deadline, so the browser's clock never has to agree
 with the server's. In-memory on purpose (a restart outlasts the cooldown).
 Tune the constant against the `retry_after` values in `jd_fetch_log.jsonl`.
@@ -1700,7 +1705,7 @@ backup failure can't block the daily-checklist page.
 - `discard_failing_staged() -> int` — drop every staged row with `_prefilter_pass=False`; returns count.
 - `staged_alert_age(row) -> tuple[str, int, bool] | None` — when the LinkedIn alert behind a staged row arrived, as `(YYYY-MM-DD, days_ago, exact)`. Uses `alert_received_at` (exact) and falls back to `fetched_at` (`exact=False`, meaning the alert arrived on or before that day) for rows staged before the field existed.
 - `staged_alert_label(row) -> str` — display string for `staged_alert_age`, e.g. `Alert received Dec 14 (2d ago)` or `Alert received on or before Nov 22 (24d ago)`; `""` when no date is known. Rendered in each staged row's header.
-- `fetch_jd_for_staged(staging_id) -> tuple[bool, str]` — lazily imports `linkedin_fetch._fetch_jd_text`, attempts a single JD fetch for the staged row, persists if it succeeds, and returns a user-facing message keyed off the failure reason (`auth_wall`, `expired`, `not_found`, `rate_limited`, `short`, `http_error`, `exception`). `not_found` (404/410) says the posting is most likely closed and includes the alert's age; `rate_limited` (429) says explicitly that it does **not** mean the job is closed, and starts the `LINKEDIN_429_COOLDOWN_SECONDS` cooldown; during a cooldown the call returns a refusal with the time left and makes no request.
+- `fetch_jd_for_staged(staging_id) -> tuple[bool, str]` — lazily imports `linkedin_fetch._fetch_jd_text`, attempts a single JD fetch for the staged row, persists if it succeeds, and returns a user-facing message keyed off the failure reason (`auth_wall`, `expired`, `not_found`, `rate_limited`, `short`, `http_error`, `exception`). `not_found` (404/410) says the posting is most likely closed and includes the alert's age; `rate_limited` (429) says explicitly that it does **not** mean the job is closed, and starts that row's `LINKEDIN_429_COOLDOWN_SECONDS` cooldown; during it, the call returns a refusal for that row with the time left and makes no request. Other rows fetch normally.
 
 #### Cover-letter flash helpers
 - `set_cl_flash(kind, text)` / `pop_cl_flash() -> dict | None` — same shape as the LinkedIn flash slot.
@@ -1746,7 +1751,7 @@ backup failure can't block the daily-checklist page.
 - `resume_page() -> str` — `/resume` view.
 - `render_section_body(sid, view='default', cl_page=1) -> str` — dispatches to the per-section body renderer. A single `view` query param is shared across sections; only the open section interprets it (status_updates: `active`/`ghosted`; linkedin: `default`/`all`/`failing`). `code_drills` accepts the parameter for signature parity but ignores it — it always shows the current drill's current part. `cl_page` is passed only to `render_cover_letters_body`.
 - `render_linkedin_body(view='default') -> str` — LinkedIn-ingest section body; `view` controls passing-only vs. all-rows filter. Every action form (fetch / pre-filter / bulk-discard / per-row) carries a hidden `view` field so the post-action redirect stays on the active view; the section's inline `<script>` also saves/restores `window.scrollY` via `sessionStorage` so acting on a row keeps the scroll position instead of jumping to the top.
-- `render_staged_row(row, view='default') -> str` — one staged-row card (header shows the pre-filter badge plus `staged_alert_label`; during a post-429 cooldown the Fetch JD button is rendered disabled with a countdown); embeds the hidden `view` field so Ingest/Fetch JD/Discard preserve the active view on redirect.
+- `render_staged_row(row, view='default') -> str` — one staged-row card (header shows the pre-filter badge plus `staged_alert_label`; during that row's post-429 cooldown its Fetch JD button is rendered disabled with a countdown); embeds the hidden `view` field so Ingest/Fetch JD/Discard preserve the active view on redirect.
 - `render_crawl_body() -> str` — crawl-section body with the live status badge.
 - `render_status_updates_body(view='active') -> str` / `render_app_row(app) -> str` — status-updates section + per-app row with status-change buttons. Two sub-tabs: `active` (live applications, excludes ghosted) and `ghosted` (auto-flipped, awaiting the `ghosted_timeout` auto-rejection). `render_app_row` includes the `rejected_interview_failed` button. Prepends `render_inbox_matches_block(apps)`.
 - `render_inbox_matches_block(apps) -> str` / `render_inbox_match_row(m, current_status=None) -> str` — top-of-section panel for the inbox scanner: a "Scan inbox for replies" button (disabled when `linkedin_env_missing()`), plus any staged matches from `data/inbox_matches.json` whose application is still open, each with a one-click **Apply: <suggestion>** (posts to `/today/inbox/apply`) and **Dismiss** (`/today/inbox/dismiss`). The block passes each match's live application status into the row, which resolves the suggestion via `inbox_match_suggestion`. Rows show company, title, the resolved suggestion badge (recruiter screen / interview / offer / rejection reason), sender/subject, and the evidence snippet. Staged suggestions only — applying is always an explicit operator action.

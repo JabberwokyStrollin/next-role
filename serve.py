@@ -1107,19 +1107,31 @@ def parse_resume_snippets() -> dict:
 _SCRIPTS_ON_PATH = False
 
 
-# After LinkedIn answers a JD fetch with 429, every Fetch JD button is greyed
-# out with a countdown for this long, and the server refuses fetches until it
-# expires. Re-clicking during a throttle is what kept restarting it: in the
-# fetch log every 429 streak cleared within 1-3 minutes once requests stopped,
-# while 9 of 40 fetches were same-URL retries inside 60s. In-memory on purpose
-# -- a server restart takes longer than the cooldown anyway.
-LINKEDIN_429_COOLDOWN_SECONDS = 180
-_linkedin_cooldown_until = 0.0  # time.time() deadline; 0 = no cooldown
+# After LinkedIn answers a JD fetch with 429, THAT ROW's Fetch JD button is
+# greyed out with a countdown for this long, and the server refuses fetches for
+# that row until it expires. Other rows are unaffected.
+#
+# Per-row, not global, because the fetch log says a 429 is a sporadic refusal,
+# not a block: after a 429 the next request for a DIFFERENT job within 60s was
+# answered 8 of 10 times, and a retry of the SAME job was answered 8 of 8 times
+# 30-60s later (10 of 13 under 30s). A global lockout (the first version, 180s)
+# blocked fetches that would mostly have worked. The cooldown only exists to
+# stop rapid re-clicks on one row -- 9 of 40 fetches were same-URL retries
+# inside 60s. In-memory on purpose: a server restart outlasts it anyway.
+LINKEDIN_429_COOLDOWN_SECONDS = 60
+_linkedin_cooldowns: dict[str, float] = {}  # staging_id -> time.time() deadline
 
 
-def linkedin_cooldown_remaining() -> int:
-    """Whole seconds left on the post-429 Fetch JD cooldown; 0 when none."""
-    return max(0, int(_linkedin_cooldown_until - time.time() + 0.999))
+def linkedin_cooldown_remaining(staging_id: str) -> int:
+    """Whole seconds left on this staged row's post-429 Fetch JD cooldown; 0
+    when none. Expired entries are dropped on read."""
+    deadline = _linkedin_cooldowns.get(staging_id)
+    if deadline is None:
+        return 0
+    left = max(0, int(deadline - time.time() + 0.999))
+    if not left:
+        _linkedin_cooldowns.pop(staging_id, None)
+    return left
 
 
 def _fmt_countdown(seconds: int) -> str:
@@ -1171,13 +1183,13 @@ def fetch_jd_for_staged(staging_id: str) -> tuple[bool, str]:
     if not url:
         return False, "Row has no apply URL."
 
-    # Refuse during the post-429 cooldown without touching LinkedIn. The button
-    # is greyed out, but a tab rendered before the 429 can still submit.
-    left = linkedin_cooldown_remaining()
+    # Refuse during this row's post-429 cooldown without touching LinkedIn.
+    # The button is greyed out, but a tab rendered before the 429 can submit.
+    left = linkedin_cooldown_remaining(staging_id)
     if left:
         return False, (
-            f"LinkedIn is still rate-limiting. Fetch JD unlocks in "
-            f"{_fmt_countdown(left)}; paste the JD manually if you need it now."
+            f"LinkedIn rate-limited this job a moment ago. Its Fetch JD unlocks "
+            f"in {_fmt_countdown(left)}; other jobs can be fetched now."
         )
 
     global _SCRIPTS_ON_PATH
@@ -1212,13 +1224,12 @@ def fetch_jd_for_staged(staging_id: str) -> tuple[bool, str]:
             f"closed.{aged} Open the apply URL to confirm, then discard the row."
         )
     if reason == "rate_limited":
-        global _linkedin_cooldown_until
-        _linkedin_cooldown_until = time.time() + LINKEDIN_429_COOLDOWN_SECONDS
+        _linkedin_cooldowns[staging_id] = time.time() + LINKEDIN_429_COOLDOWN_SECONDS
         return False, (
-            "LinkedIn is rate-limiting us (429). This doesn't mean the job is "
-            f"closed. Fetch JD is paused for {_fmt_countdown(LINKEDIN_429_COOLDOWN_SECONDS)}; "
-            "the buttons count down and unlock on their own. Paste the JD "
-            "manually if you need it sooner."
+            "LinkedIn rate-limited this fetch (429). This doesn't mean the job "
+            f"is closed. This job's Fetch JD unlocks in "
+            f"{_fmt_countdown(LINKEDIN_429_COOLDOWN_SECONDS)}; other jobs aren't "
+            "affected. Paste the JD manually if you need it sooner."
         )
     if reason == "http_error":
         return False, "HTTP error from LinkedIn. Try again, or paste manually."
@@ -4041,29 +4052,27 @@ def render_linkedin_body(view: str = "default") -> str:
     });
   });
 
-  // Post-429 cooldown: tick each greyed-out Fetch JD button down to zero, then
-  // unlock it. One shared deadline, computed from seconds-remaining at load.
-  var cds = document.querySelectorAll('button[data-cooldown]');
-  if (cds.length) {
-    var deadline = Date.now() + parseInt(cds[0].getAttribute('data-cooldown'), 10) * 1000;
+  // Post-429 cooldown: tick each greyed-out Fetch JD button (only rows that
+  // got a 429) down to zero, then unlock it. Each button has its own deadline,
+  // computed from its seconds-remaining at load.
+  document.querySelectorAll('button[data-cooldown]').forEach(function (b) {
+    var deadline = Date.now() + parseInt(b.getAttribute('data-cooldown'), 10) * 1000;
     var tick = function () {
       var left = Math.max(0, Math.ceil((deadline - Date.now()) / 1000));
-      cds.forEach(function (b) {
-        if (left > 0) {
-          b.textContent = 'Fetch JD (' + Math.floor(left / 60) + ':' +
-                          String(left % 60).padStart(2, '0') + ')';
-        } else {
-          b.textContent = 'Fetch JD';
-          b.removeAttribute('data-cooldown');
-          b.classList.remove('fetch-cooldown');
-          b.disabled = false;
-          b.removeAttribute('title');
-        }
-      });
-      if (left > 0) { setTimeout(tick, 1000); }
+      if (left > 0) {
+        b.textContent = 'Fetch JD (' + Math.floor(left / 60) + ':' +
+                        String(left % 60).padStart(2, '0') + ')';
+        setTimeout(tick, 1000);
+      } else {
+        b.textContent = 'Fetch JD';
+        b.removeAttribute('data-cooldown');
+        b.classList.remove('fetch-cooldown');
+        b.disabled = false;
+        b.removeAttribute('title');
+      }
     };
     tick();
-  }
+  });
 })();
 </script>
 """)
@@ -4107,7 +4116,7 @@ def render_staged_row(row: dict, view: str = "default") -> str:
             f'<textarea name="jd_text" rows="6" '
             f'placeholder="Paste JD here, or click Fetch JD. {MIN_JD_LENGTH}+ chars required."></textarea>'
         )
-        left = linkedin_cooldown_remaining()
+        left = linkedin_cooldown_remaining(row.get("staging_id", ""))
         if left:
             # Greyed out with a live countdown; the page script re-enables it
             # at zero. data-cooldown carries seconds REMAINING, not a deadline,
@@ -4116,7 +4125,7 @@ def render_staged_row(row: dict, view: str = "default") -> str:
                 '<button class="btn-mini fetch-cooldown" type="submit" '
                 'formaction="/today/linkedin/fetchjd" formnovalidate disabled '
                 f'data-cooldown="{left}" '
-                'title="LinkedIn rate-limited the last fetch (429)">'
+                'title="LinkedIn rate-limited the last fetch of this job (429)">'
                 f'Fetch JD ({_fmt_countdown(left)})</button>'
             )
         else:

@@ -94,8 +94,9 @@ SETUP.md.
    or not you've already opened it, and never marks mail read
    (`python scripts/linkedin_fetch.py --window-days N` to look further back).
    Each row shows when its alert arrived. If LinkedIn rate-limits a JD
-   fetch (HTTP 429), every **Fetch JD** button greys out with a 3-minute
-   countdown and unlocks itself; paste the JD by hand if you need it sooner.
+   fetch (HTTP 429), that row's **Fetch JD** button greys out with a
+   1-minute countdown and unlocks itself; other rows can still be fetched.
+   Paste the JD by hand if you need it sooner.
 4. **Cover letters & apply** — ranked apply queue, 30 rows per page with
    **Prev / Next** links to page through the whole ranking. For each job:
    generate a cover letter, optionally generate a comp estimate, open
