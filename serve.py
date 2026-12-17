@@ -612,14 +612,45 @@ def pop_research_flash() -> dict | None:
     return f
 
 
-def _flash_notice_html(flash: dict | None) -> str:
-    """Render a popped flash dict as a .notice div, or empty string."""
+def _flash_notice_html(flash: dict | None, inline: bool = False) -> str:
+    """Render a popped flash dict as a .notice div, or empty string. ``inline``
+    renders it inside a row, directly above that row's buttons (see
+    split_row_flash); the page script scrolls an off-screen inline notice into
+    view."""
     if not flash:
         return ""
     kind = flash.get("kind", "info")
     cls  = "notice-warn" if kind == "warn" else ("notice-ok" if kind == "ok" else "notice-info")
+    if inline:
+        cls += " notice-inline"
     from html import escape as esc
     return f'<div class="notice {cls}">{esc(flash.get("text", ""))}</div>'
+
+
+# Row-anchored flashes. A row action (Fetch JD, Generate CL, Apply, ...) tags
+# its pending flash with the DOM id of the row it came from; the section then
+# shows the message inside that row, right above its buttons, instead of at the
+# top of the section where it's easy to miss when scrolled down. Section-wide
+# actions (Fetch alerts, Pre-filter, Inbox scan) don't anchor and stay on top.
+
+
+def anchor_flash(flash: dict | None, anchor: str) -> None:
+    """Tag a pending flash with the DOM id of the row it belongs to (e.g.
+    ``row-<staging_id>``, ``cl-<job_id>``, ``match-<match_id>``). Call right
+    after the set_*_flash in a row-action handler. No-op without a flash."""
+    if flash is not None and anchor:
+        flash["anchor"] = anchor
+
+
+def split_row_flash(flash: dict | None, row_anchors: set[str]) -> tuple[dict | None, dict | None]:
+    """Decide where a popped flash renders: ``(top, inline)``. It goes inline
+    only when its anchor is one of the rows actually being rendered; otherwise
+    -- no anchor, or the row is gone (ingested, archived, applied) or on another
+    page of the queue -- it falls back to the top of the section, so a message
+    can never vanish."""
+    if flash and flash.get("anchor") in row_anchors:
+        return None, flash
+    return flash, None
 
 
 def run_company_research(company_id: str) -> tuple[bool, str]:
@@ -1288,6 +1319,7 @@ STYLE = """
                  border: 0.5px solid rgba(46,117,182,0.3); }
   .notice-ok   { background: #e6f4ec; color: #1a5c2e;
                  border: 0.5px solid rgba(26,92,46,0.3); }
+  .notice-inline { margin: 8px 0; }
   .pipeline { margin-top: 8px; }
   .job-row { display: flex; align-items: center; gap: 12px;
              padding: 8px 0; border-bottom: 0.5px solid rgba(0,0,0,0.08); }
@@ -1667,7 +1699,23 @@ def page(title: str, body: str, nav_query: str = "", wide: bool = False) -> str:
   {search_form}
 </div>
 {body}
-</div></body></html>"""
+</div>
+<script>
+// A row-anchored flash renders above that row's buttons. If it landed off
+// screen (the action reloaded the page at the top, or the row is far down),
+// bring it into view. Runs after load so scroll-restore scripts go first.
+window.addEventListener('load', function () {{
+  setTimeout(function () {{
+    var n = document.querySelector('.notice-inline');
+    if (!n) return;
+    var r = n.getBoundingClientRect();
+    if (r.top < 0 || r.bottom > window.innerHeight) {{
+      n.scrollIntoView({{block: 'center'}});
+    }}
+  }}, 0);
+}});
+</script>
+</body></html>"""
 
 
 def ingest_form(
@@ -3884,14 +3932,11 @@ def render_linkedin_body(view: str = "default") -> str:
 
     parts = []
 
-    flash = pop_linkedin_flash()
-    if flash:
-        cls = {
-            "ok":   "notice notice-ok",
-            "warn": "notice notice-warn",
-            "info": "notice notice-info",
-        }.get(flash["kind"], "notice notice-info")
-        parts.append(f'<div class="{cls}">{esc(flash["text"])}</div>')
+    # Rendered at the top unless it belongs to a row shown below; that's only
+    # known once the visible rows are, so keep the slot and fill it later.
+    flash     = pop_linkedin_flash()
+    flash_idx = len(parts)
+    parts.append(_flash_notice_html(flash))
 
     missing = linkedin_env_missing()
     if missing:
@@ -3998,9 +4043,16 @@ def render_linkedin_body(view: str = "default") -> str:
     capped  = visible[:RENDER_ROW_CAP]
     overage = len(visible) - len(capped)
 
+    top_flash, row_flash = split_row_flash(
+        flash, {f"row-{r.get('staging_id', '')}" for r in capped})
+    parts[flash_idx] = _flash_notice_html(top_flash)
+
     parts.append('<div class="staged-list">')
     for row in capped:
-        parts.append(render_staged_row(row, view))
+        notice = ""
+        if row_flash and row_flash.get("anchor") == f"row-{row.get('staging_id', '')}":
+            notice = _flash_notice_html(row_flash, inline=True)
+        parts.append(render_staged_row(row, view, notice=notice))
     parts.append('</div>')
 
     if overage > 0:
@@ -4080,7 +4132,7 @@ def render_linkedin_body(view: str = "default") -> str:
     return "\n".join(parts)
 
 
-def render_staged_row(row: dict, view: str = "default") -> str:
+def render_staged_row(row: dict, view: str = "default", notice: str = "") -> str:
     from html import escape as esc
 
     sid       = esc(row.get("staging_id", ""))
@@ -4163,6 +4215,7 @@ def render_staged_row(row: dict, view: str = "default") -> str:
         <input name="apply_url" value="{apply_url}">
         <label>{jd_label}</label>
         {jd_textarea}
+        {notice}
         <div class="staged-actions">
           <button class="btn btn-primary" style="margin-top:0">Ingest</button>
           {fetch_jd_btn}
@@ -4303,9 +4356,9 @@ def render_inbox_matches_block(apps: list[dict]) -> str:
 
     parts = []
 
-    flash = pop_inbox_flash()
-    if flash:
-        parts.append(_flash_notice_html(flash))
+    flash     = pop_inbox_flash()
+    flash_idx = len(parts)
+    parts.append(_flash_notice_html(flash))
 
     missing = linkedin_env_missing()
     scan_disabled = ' disabled title="Set IMAP env vars first"' if missing else ""
@@ -4348,8 +4401,18 @@ def render_inbox_matches_block(apps: list[dict]) -> str:
     live.sort(key=lambda m: 0 if m.get("email_status") == "needs_reply" else 1)
     n_reply = sum(1 for m in live if m.get("email_status") == "needs_reply")
 
+    top_flash, row_flash = split_row_flash(
+        flash, {f"match-{m.get('match_id', '')}" for m in live})
+    parts[flash_idx] = _flash_notice_html(top_flash)
+
+    def _match_notice(m: dict) -> str:
+        if row_flash and row_flash.get("anchor") == f"match-{m.get('match_id', '')}":
+            return _flash_notice_html(row_flash, inline=True)
+        return ""
+
     rows = "".join(
-        render_inbox_match_row(m, (app_by_id.get(m.get("application_id")) or {}).get("status"))
+        render_inbox_match_row(m, (app_by_id.get(m.get("application_id")) or {}).get("status"),
+                               notice=_match_notice(m))
         for m in live)
     reply_note = (f' <strong>{n_reply}</strong> need a reply from you.'
                   if n_reply else '')
@@ -4363,7 +4426,8 @@ def render_inbox_matches_block(apps: list[dict]) -> str:
     return "".join(parts)
 
 
-def render_inbox_match_row(m: dict, current_status: str | None = None) -> str:
+def render_inbox_match_row(m: dict, current_status: str | None = None,
+                           notice: str = "") -> str:
     from html import escape as esc
     company  = esc(m.get("company_name", "?"))[:30]
     title    = esc(m.get("title", ""))[:60]
@@ -4403,7 +4467,7 @@ def render_inbox_match_row(m: dict, current_status: str | None = None) -> str:
 
     meta_bits = " · ".join(x for x in (f"from {from_a}", received) if x)
     return f"""
-    <div class="app-row">
+    <div class="app-row" id="match-{match_id}">
       <div class="app-meta">
         <span class="app-company">{company}</span>
         <span class="app-title">{title}</span>
@@ -4414,6 +4478,7 @@ def render_inbox_match_row(m: dict, current_status: str | None = None) -> str:
         <strong>Subject:</strong> {subject}
         {f'<br><em>“{evidence}”</em>' if evidence else ''}
       </div>
+      {notice}
       <div class="app-buttons">
         {apply_btn}
         <form method="POST" action="/today/inbox/dismiss" style="display:inline">
@@ -4476,18 +4541,11 @@ def render_cover_letters_body(cl_page: int = 1) -> str:
 
     parts = []
 
-    flash = pop_cl_flash()
-    if flash:
-        cls = {
-            "ok":   "notice notice-ok",
-            "warn": "notice notice-warn",
-            "info": "notice notice-info",
-        }.get(flash["kind"], "notice notice-info")
-        parts.append(f'<div class="{cls}">{esc(flash["text"])}</div>')
-
-    research_notice = _flash_notice_html(pop_research_flash())
-    if research_notice:
-        parts.append(research_notice)
+    # Both flashes render at the top unless they belong to a queue row on this
+    # page; that's only known once the page's rows are, so fill the slot later.
+    flashes   = [pop_cl_flash(), pop_research_flash()]
+    flash_idx = len(parts)
+    parts.append("".join(_flash_notice_html(f) for f in flashes))
 
     # Applications-sent-today meter. Counted from application_tracker
     # (date_applied == today) so it resets daily; hitting DAILY_APPLICATION_GOAL
@@ -4587,10 +4645,22 @@ def render_cover_letters_body(cl_page: int = 1) -> str:
 
     pager_html = render_cl_pager(cl_page, n_pages, start, len(visible), len(eligible))
     parts.append(pager_html)
+    row_anchors = {f"cl-{j.get('job_id', '')}" for j in visible}
+    top_html, row_flashes = "", []
+    for f in flashes:
+        top, inline = split_row_flash(f, row_anchors)
+        top_html += _flash_notice_html(top)
+        if inline:
+            row_flashes.append(inline)
+    parts[flash_idx] = top_html
+
     parts.append('<div class="cl-list">')
     for job in visible:
+        anchor = f"cl-{job.get('job_id', '')}"
+        notice = "".join(_flash_notice_html(f, inline=True)
+                         for f in row_flashes if f.get("anchor") == anchor)
         parts.append(render_cl_row(job, co_by_id, comp_by_job.get(job.get("job_id", "")), apps,
-                                   return_to=row_return_to))
+                                   return_to=row_return_to, notice=notice))
     parts.append('</div>')
     parts.append(pager_html)
 
@@ -4891,7 +4961,8 @@ def render_cl_pager(cl_page: int, n_pages: int, start: int, n_visible: int,
 
 def render_cl_row(job: dict, co_by_id: dict | None = None,
                   comp_record: dict | None = None,
-                  apps: list | None = None, return_to: str = "") -> str:
+                  apps: list | None = None, return_to: str = "",
+                  notice: str = "") -> str:
     from html import escape as esc
 
     job_id    = esc(job.get("job_id", ""))
@@ -5027,6 +5098,7 @@ def render_cl_row(job: dict, co_by_id: dict | None = None,
             f'<form method="POST" action="/today/company/research" class="cl-form" '
             f'style="display:inline;margin:0">'
             f'<input type="hidden" name="company_id" value="{stub_company_id}">'
+            f'<input type="hidden" name="job_id" value="{job_id}">'
             f'<button class="btn-mini pf-stub" type="submit" '
             f'title="Run Haiku research now (~20–30s). Sponsorship + remote-fit '
             f'are at stub defaults until this completes.">research now</button>'
@@ -5068,6 +5140,7 @@ def render_cl_row(job: dict, co_by_id: dict | None = None,
       {notes_block}
       {cl_file_block}
       {comp_panel}
+      {notice}
       <div class="cl-actions">
         <form method="POST" action="/today/cl/generate" class="cl-form" style="display:inline">
           <input type="hidden" name="job_id" value="{job_id}">
@@ -6008,6 +6081,8 @@ class Handler(BaseHTTPRequestHandler):
                     tail = "; ".join(tail_lines) or "see server log"
                     set_linkedin_flash("warn", f"Ingest failed — {tail}")
 
+            if staging_id:
+                anchor_flash(_linkedin_flash, f"row-{staging_id}")
             self.redirect_today("linkedin_ingest", view=view)
             return
 
@@ -6052,6 +6127,7 @@ class Handler(BaseHTTPRequestHandler):
             ok, msg = fetch_jd_for_staged(staging_id)
             kind    = "ok" if ok else "warn"
             set_linkedin_flash(kind, f"Fetch JD: {msg}")
+            anchor_flash(_linkedin_flash, f"row-{staging_id}")
             self.redirect_today("linkedin_ingest", fragment=f"row-{staging_id}", view=view)
             return
 
@@ -6120,6 +6196,8 @@ class Handler(BaseHTTPRequestHandler):
                 except Exception as e:
                     set_cl_flash("warn", f"Failed to launch generate_cl.js: {e}")
 
+            if job_id:
+                anchor_flash(_cl_flash, f"cl-{job_id}")
             self.redirect_or_today(params, "cover_letters", fragment=f"cl-{job_id}")
             return
 
@@ -6135,6 +6213,9 @@ class Handler(BaseHTTPRequestHandler):
                 ok, msg = run_company_research(company_id)
                 set_research_flash("ok" if ok else "warn", msg)
 
+            job_id = params.get("job_id", [""])[0].strip()
+            if job_id:
+                anchor_flash(_research_flash, f"cl-{job_id}")
             self.redirect_or_today(params, "cover_letters")
             return
 
@@ -6178,6 +6259,8 @@ class Handler(BaseHTTPRequestHandler):
                 except Exception as e:
                     set_cl_flash("warn", f"Failed to launch comp_estimate.py: {e}")
 
+            if job_id:
+                anchor_flash(_cl_flash, f"cl-{job_id}")
             self.redirect_or_today(params, "cover_letters", fragment=f"cl-{job_id}")
             return
 
@@ -6204,6 +6287,8 @@ class Handler(BaseHTTPRequestHandler):
                     except Exception as e:
                         set_cl_flash("warn", f"Open failed — {e}")
 
+            if job_id:
+                anchor_flash(_cl_flash, f"cl-{job_id}")
             self.redirect_or_today(params, "cover_letters", fragment=f"cl-{job_id}")
             return
 
@@ -6234,6 +6319,8 @@ class Handler(BaseHTTPRequestHandler):
             # The row is gone after this, so drop its #cl-<id> fragment and land
             # on the section instead (same page of the queue via return_to).
             _strip_row_fragment(params)
+            if job_id:
+                anchor_flash(_cl_flash, f"cl-{job_id}")
             self.redirect_or_today(params, "cover_letters")
             return
 
@@ -6271,6 +6358,8 @@ class Handler(BaseHTTPRequestHandler):
             # The row is gone after this, so drop its #cl-<id> fragment and land
             # on the section instead (same page of the queue via return_to).
             _strip_row_fragment(params)
+            if job_id:
+                anchor_flash(_cl_flash, f"cl-{job_id}")
             self.redirect_or_today(params, "cover_letters")
             return
 
@@ -6671,6 +6760,8 @@ class Handler(BaseHTTPRequestHandler):
                             [l for l in (result.stdout or "").splitlines() if l.strip()][-3:])
                         set_inbox_flash("warn", f"Apply failed — {tail or 'see server log'}")
 
+            if match_id:
+                anchor_flash(_inbox_flash, f"match-{match_id}")
             self.redirect_today("status_updates")
             return
 
@@ -6684,6 +6775,8 @@ class Handler(BaseHTTPRequestHandler):
                 if target:
                     set_inbox_flash(
                         "info", f"Dismissed match for {target.get('company_name','?')}.")
+            if match_id:
+                anchor_flash(_inbox_flash, f"match-{match_id}")
             self.redirect_today("status_updates")
             return
 

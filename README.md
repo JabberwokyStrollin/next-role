@@ -97,6 +97,10 @@ SETUP.md.
    fetch (HTTP 429), that row's **Fetch JD** button greys out with a
    1-minute countdown and unlocks itself; other rows can still be fetched.
    Paste the JD by hand if you need it sooner.
+   Result and error messages from a row's buttons (Fetch JD, Ingest,
+   Generate CL, Apply, ...) appear inside that row, right above the buttons,
+   and the page scrolls to them; messages for whole-section actions stay at
+   the top of the section.
 4. **Cover letters & apply** — ranked apply queue, 30 rows per page with
    **Prev / Next** links to page through the whole ranking. For each job:
    generate a cover letter, optionally generate a comp estimate, open
