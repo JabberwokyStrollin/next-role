@@ -1240,6 +1240,21 @@ Each entry in `parts`:
 
 ---
 
+## `data/bookmarklet_token.txt`
+
+Single line: a random secret (`secrets.token_urlsafe(24)`) created by
+`serve.bookmarklet_token()` the first time `/today` renders the Send JD
+install link. Every installed bookmarklet carries it, and
+`POST /linkedin/receive-jd` rejects requests without it, so another site
+can't push text into staged LinkedIn rows through the receive page.
+
+- **Delete it** to revoke all installed bookmarks; a new one is generated on
+  the next `/today` render, and the bookmark must then be re-dragged.
+- Not secret beyond this machine: it is embedded in the `/today` HTML,
+  which is served only on `localhost`.
+
+---
+
 ## `data/backups/`
 
 **Role.** Daily snapshots of the gitignored `data/` files, so a stray delete or

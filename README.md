@@ -99,6 +99,24 @@ SETUP.md.
    fetch (HTTP 429), that row's **Fetch JD** button greys out with a
    1-minute countdown and unlocks itself; other rows can still be fetched.
    Paste the JD by hand if you need it sooner.
+   Rows are listed newest alert first.
+   **Send JD bookmarklet** (avoids the rate limit entirely): drag the
+   **📋 Send JD to next-role** link from the LinkedIn section to your
+   bookmarks bar. Then click a row's **open ↗**, and on the LinkedIn page
+   click the bookmark. It reads the JD off the page you're looking at,
+   saves it to that row, **ingests the job** (no separate Ingest click; the
+   result tab waits up to a minute for scoring), closes the tabs, and
+   refreshes `/today`; a status
+   box on the LinkedIn page shows each step (allow pop-ups for linkedin.com
+   if the browser asks). If it
+   can't find the description, highlight the description text and click
+   the bookmark again; it sends whatever you selected. It also copies the
+   JD to your clipboard, so a blocked send can just be pasted. The bookmark stores
+   its code, so after an update to it, drag a fresh copy from `/today`. If
+   LinkedIn says the job is no longer accepting applications, the tab stays
+   open with a **Discard this row** button instead (that job isn't ingested).
+   If ingest fails or a gate discards the job, the result tab stays open with
+   the reason; on a failure the JD stays on the row, so **Ingest** retries it.
    Result and error messages from a row's buttons (Fetch JD, Ingest,
    Generate CL, Apply, ...) appear inside that row, right above the buttons,
    and the page scrolls to them; messages for whole-section actions stay at

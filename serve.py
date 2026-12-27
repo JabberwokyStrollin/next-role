@@ -19,7 +19,9 @@ Usage:
 import argparse
 import json
 import os
+import hmac
 import re
+import secrets
 import subprocess
 import sys
 import threading
@@ -1202,6 +1204,360 @@ def staged_alert_age(row: dict) -> tuple[str, int, bool] | None:
     return None
 
 
+# ── "Send JD to next-role" bookmarklet ───────────────────────────────────────
+#
+# The operator opens a staged row's LinkedIn page in their own (logged-in)
+# browser and clicks a bookmarklet, which reads the JD off the page and hands it
+# to this server. LinkedIn sees an ordinary page view, so this path never hits
+# the 429s that throttle the server-side Fetch JD. Nothing is automated: the
+# operator does the browsing, the bookmarklet only copies what's on screen.
+#
+# Transport: the bookmarklet opens a NEW TAB on this server, /linkedin/receive,
+# with the payload in the URL fragment (#...). That page then POSTs it to
+# /linkedin/receive-jd from its own origin. Two earlier transports failed on
+# the logged-in site:
+#   - fetch() from the LinkedIn page: blocked by LinkedIn's CSP connect-src.
+#   - a form POST from the LinkedIn page: silently blocked on the logged-in
+#     site (the anonymous page sets no form-action, so it tested fine), and the
+#     operator saw the bookmark "do nothing".
+# Opening a tab isn't governed by either directive. The fragment never goes over
+# the wire, so the JD size isn't bound by the server's request-line limit, and
+# the receive page strips it from the address bar/history once read.
+#
+# Both tabs close themselves on a clean save -- possible because they were
+# opened by script: "open ↗" opens the LinkedIn tab with window.open, and the
+# bookmarklet opens the receive tab the same way. The receive page tells /today
+# to refresh over a same-origin BroadcastChannel.
+#
+# Every step is shown in an on-page status box, and the JD is copied to the
+# clipboard first, so a failure is never silent and never loses the text.
+
+# Shared secret carried by every bookmarklet copy and checked by the receiver.
+# The receive page will POST whatever its URL fragment holds, and any site can
+# open that URL, so without this another site could write text into a staged
+# row. Generated once and kept in data/ so it survives restarts (re-dragging
+# the bookmark isn't needed after one).
+BOOKMARKLET_TOKEN_PATH = DATA_DIR / "bookmarklet_token.txt"
+
+# Seconds an accepted connection may sit idle before Handler drops it. See the
+# comment on Handler.timeout: without it a browser preconnect socket stalls the
+# single-threaded server and the bookmarklet's receive tab hangs.
+HANDLER_SOCKET_TIMEOUT = 3
+
+
+def bookmarklet_token() -> str:
+    """The bookmarklet secret, created on first use."""
+    try:
+        tok = BOOKMARKLET_TOKEN_PATH.read_text(encoding="utf-8").strip()
+    except FileNotFoundError:
+        tok = ""
+    if len(tok) < 20:
+        tok = secrets.token_urlsafe(24)
+        BOOKMARKLET_TOKEN_PATH.write_text(tok, encoding="utf-8")
+    return tok
+
+
+# Bookmarklet body. __TOKEN__ is filled in when the install link is rendered;
+# __ORIGIN__ in the browser from the /today page's own origin, so the bookmark
+# follows whatever --port the server runs on.
+#
+# Finding the JD, in order:
+#   1. Text the operator has selected (>= 200 chars) -- an explicit choice, and
+#      the fallback that works on any layout.
+#   2. The "About the job" heading: take the smallest ancestor whose text is a
+#      real description. LinkedIn's logged-in pages use generated class names,
+#      so class selectors alone found nothing there; the heading is stable. Found
+#      by walking TEXT nodes, so it never reads the text of every element.
+#   3. Known class selectors (older logged-in markup, then the guest page).
+# Each strategy also searches same-origin iframes. On failure the status box
+# lists the headings it saw, so a new layout can be diagnosed from one paste.
+LINKEDIN_BOOKMARKLET_JS = r"""(function () {
+  var O = '__ORIGIN__', TOKEN = '__TOKEN__', MIN = 200, MAX = 30000;
+  var box = document.createElement('div');
+  box.style.cssText = 'position:fixed;z-index:2147483647;top:14px;right:14px;' +
+    'max-width:400px;padding:10px 14px;background:#1F3864;color:#fff;' +
+    'font:13px/1.45 -apple-system,Segoe UI,sans-serif;border-radius:8px;' +
+    'box-shadow:0 4px 16px rgba(0,0,0,.35);white-space:pre-wrap;cursor:pointer';
+  box.title = 'Click to dismiss';
+  box.onclick = function () { box.remove(); };
+  var say = function (msg, bad) {
+    box.textContent = 'next-role: ' + msg;
+    box.style.background = bad ? '#8a3b12' : '#1F3864';
+    if (!box.parentNode) document.body.appendChild(box);
+  };
+  try {
+    say('reading the job description...');
+    var m = location.pathname.match(/\/jobs\/view\/(\d+)/) ||
+            location.search.match(/[?&]currentJobId=(\d+)/);
+    if (!m) { say('open a LinkedIn job page first.', true); return; }
+    var docs = [document];
+    document.querySelectorAll('iframe').forEach(function (f) {
+      try { if (f.contentDocument && f.contentDocument.body) docs.push(f.contentDocument); }
+      catch (e) {}
+    });
+    var txt = function (el) { return ((el && (el.innerText || el.textContent)) || '').trim(); };
+    var HEAD = /^about (the|this) (job|role)$/i;
+    var byHeading = function (d) {
+      var w = d.createTreeWalker(d.body, NodeFilter.SHOW_TEXT, null), node;
+      while ((node = w.nextNode())) {
+        if (!HEAD.test((node.nodeValue || '').trim())) continue;
+        var n = node.parentElement;
+        for (var k = 0; k < 12 && n; k++) {
+          n = n.parentElement;
+          var x = txt(n);
+          if (x.length >= MIN + 20) {
+            return x.length <= MAX ? x.replace(/^about (the|this) (job|role)\s*/i, '') : '';
+          }
+        }
+      }
+      return '';
+    };
+    var sels = ['#job-details', '.jobs-description__content',
+                '.jobs-description-content__text', '.jobs-box__html-content',
+                '.description__text--rich', '.show-more-less-html__markup'];
+    var bySelector = function (d) {
+      var best = '';
+      for (var i = 0; i < sels.length; i++) {
+        var x = txt(d.querySelector(sels[i]));
+        if (x.length > best.length) best = x;
+        if (best.length >= MIN) break;
+      }
+      return best;
+    };
+    var t = '';
+    for (var di = 0; di < docs.length; di++) {
+      var sel = '';
+      try { sel = (docs[di].getSelection() || '').toString().trim(); } catch (e) {}
+      if (sel.length >= MIN) { t = sel; break; }
+    }
+    [byHeading, bySelector].forEach(function (fn) {
+      for (var di = 0; di < docs.length && t.length < MIN; di++) {
+        var x = fn(docs[di]);
+        if (x.length > t.length) t = x;
+      }
+    });
+    var closed = docs.some(function (d) {
+      return /no longer accepting applications/i.test(txt(d.body));
+    });
+    if (t.length < MIN && !closed) {
+      var heads = [];
+      docs.forEach(function (d) {
+        d.querySelectorAll('h1,h2,h3').forEach(function (h) {
+          var x = txt(h).replace(/\s+/g, ' ');
+          if (x && heads.length < 8) heads.push(x.slice(0, 40));
+        });
+      });
+      say('could not find the job description on this page.\n\n' +
+          'Select the description text (drag across it), then click the ' +
+          'bookmark again.\n\nDebug - headings seen: ' +
+          (heads.join(' | ') || '(none)') + ' | frames: ' + docs.length, true);
+      return;
+    }
+    // Safety net while the click still counts as a user gesture: if anything
+    // below is blocked, the JD can simply be pasted into the row.
+    try { navigator.clipboard.writeText(t).catch(function () {}); } catch (e) {}
+    var payload = encodeURIComponent(JSON.stringify(
+      {job_id: m[1], url: location.href, jd_text: t, closed: closed, token: TOKEN}));
+    var w = window.open(O + '/linkedin/receive#' + payload, '_blank');
+    if (!w) {
+      say('the browser blocked the next-role tab. Allow pop-ups for ' +
+          'linkedin.com and click the bookmark again. (The JD is also on your ' +
+          'clipboard - you can paste it into the row on /today.)', true);
+      return;
+    }
+    say('sent ' + t.length + ' chars to next-role' +
+        (closed ? ' (LinkedIn says this job is closed)' : '') + '.');
+    // Close this LinkedIn tab if it was opened by "open ↗" (script-opened tabs
+    // are script-closable; otherwise this is a no-op and the box stays).
+    setTimeout(function () { window.close(); }, 400);
+  } catch (e) {
+    say('error: ' + (e && e.message ? e.message : e) +
+        '\n(The JD may be on your clipboard. Please report this message.)', true);
+  }
+})();"""
+
+
+def receive_bookmarklet_jd(job_id: str, jd_text: str, closed: bool) -> tuple[str, dict | None, str]:
+    """Store a JD sent by the bookmarklet on the staged row with this LinkedIn
+    job id, then ingest it via ``run_ingest`` (the same path as the row's
+    Ingest button) unless LinkedIn says the job is closed. Returns
+    ``(status, row, message)``; ``status`` is one of
+    ``ingested`` (in the pipeline, row removed) /
+    ``discarded`` (an ingest gate rejected it, row removed) /
+    ``ingest_failed`` (JD stored, ingest errored, row kept for a retry) /
+    ``saved`` (JD stored, not ingested: row missing company/title/location/URL) /
+    ``saved_closed`` (JD stored, not ingested: LinkedIn says the job is closed) /
+    ``closed`` (no JD, job closed) / ``no_row`` / ``short``. Blocks for the
+    ingest's scoring call. Sets a LinkedIn flash (anchored to the row when it
+    is still there) so /today shows the outcome."""
+    rows   = load_staged_emails()
+    target = next((r for r in rows if str(r.get("linkedin_job_id") or "") == job_id), None)
+    if not target:
+        return "no_row", None, (
+            f"LinkedIn job {job_id} isn't in your staged list (already ingested, "
+            "discarded, or never in an alert). Nothing was saved."
+        )
+    label  = f"{target.get('company', '?')} — {target.get('title', '?')}"
+    anchor = f"row-{target.get('staging_id', '')}"
+    if len(jd_text) < MIN_JD_LENGTH:
+        if closed:
+            msg = (f"LinkedIn shows {label} is no longer accepting applications, "
+                   "and no JD was on the page. Discard the row.")
+            set_linkedin_flash("warn", msg)
+            anchor_flash(_linkedin_flash, anchor)
+            return "closed", target, msg
+        msg = (f"The page's JD was too short to use ({len(jd_text)} chars, need "
+               f"{MIN_JD_LENGTH}+). Nothing was saved for {label}.")
+        return "short", target, msg
+
+    target["jd_text"] = jd_text
+    save_staged_emails(rows)
+    if closed:
+        msg = (f"Saved the JD for {label} ({len(jd_text)} chars), but LinkedIn shows "
+               "it is no longer accepting applications. Not ingested.")
+        set_linkedin_flash("warn", msg)
+        anchor_flash(_linkedin_flash, anchor)
+        return "saved_closed", target, msg
+
+    # Clean save: ingest straight away, exactly as the row's Ingest button would
+    # with the row's stored fields. The JD is already saved, so a failed ingest
+    # leaves the row on /today ready for a manual retry -- nothing is lost.
+    company   = (target.get("company") or "").strip()
+    title     = (target.get("title") or "").strip()
+    location  = (target.get("location") or "").strip()
+    apply_url = (target.get("apply_url") or "").strip()
+    if not (company and title and location and apply_url):
+        msg = (f"Saved the JD for {label}, but didn't ingest: the row is missing a "
+               "company, title, location, or apply URL. Fill it in and click Ingest.")
+        set_linkedin_flash("warn", msg)
+        anchor_flash(_linkedin_flash, anchor)
+        return "saved", target, msg
+    ok, output = run_ingest(apply_url, company, title, location, jd_text, "")
+    tail = "; ".join([l for l in output.splitlines() if l.strip()][-3:]) or "see server log"
+    if ok:
+        # Same as the Ingest button: the row leaves the staged list either way.
+        # ingest.py exits 0 on a gate discard too (location, work model, ...),
+        # so tell the two apart rather than reporting a discard as "Ingested".
+        remove_staged(target.get("staging_id", ""))
+        if "not added to pipeline" in output:
+            why = "; ".join([l.strip() for l in output.splitlines()
+                             if l.strip() and "not added to pipeline" not in l][-2:])
+            msg = f"Not ingested: {label} was discarded by ingest — {why or 'see server log'}"
+            set_linkedin_flash("warn", msg)
+            return "discarded", target, msg
+        msg = f"Ingested: {label} ({len(jd_text)} chars, sent from your browser)."
+        set_linkedin_flash("ok", msg)
+        return "ingested", target, msg
+    msg = (f"Saved the JD for {label}, but ingest failed — {tail}. "
+           "The row is still on /today; click Ingest to retry.")
+    set_linkedin_flash("warn", msg)
+    anchor_flash(_linkedin_flash, anchor)
+    return "ingest_failed", target, msg
+
+
+def render_bookmarklet_install() -> str:
+    """Draggable "Send JD to next-role" link for the bookmarks bar. The href is
+    built in the browser from LINKEDIN_BOOKMARKLET_JS with this page's origin,
+    so the bookmarklet always points at the port the server is running on."""
+    from html import escape as esc
+    return f"""
+<div class="bm-install">
+  <a id="nr-bookmarklet" class="bm-link" href="#"
+     data-src="{esc(LINKEDIN_BOOKMARKLET_JS.replace('__TOKEN__', bookmarklet_token()))}"
+     title="Drag me to your bookmarks bar"
+     onclick="alert('Drag this link to your bookmarks bar, then click it on a LinkedIn job page.'); return false;">📋 Send JD to next-role</a>
+  <span>Drag to your bookmarks bar. Open a row's LinkedIn page with <strong>open ↗</strong>,
+  then click the bookmark: it saves the JD, ingests the job and closes the tabs. Avoids LinkedIn's
+  rate limit because you're the one loading the page. If it can't find the JD,
+  highlight the description and click it again.</span>
+  <script>
+  (function () {{
+    var a = document.getElementById('nr-bookmarklet');
+    var src = a.getAttribute('data-src').replace('__ORIGIN__', location.origin);
+    a.href = 'javascript:' + encodeURIComponent(src);
+  }})();
+  </script>
+</div>"""
+
+
+def render_receive_jd_result(status: str, row: dict | None, message: str) -> str:
+    """HTML for the outcome of a bookmarklet send, inserted into the receive
+    page: the message, plus a Discard button when LinkedIn says the job is
+    closed."""
+    from html import escape as esc
+    cls   = "notice-ok" if status == "ingested" else "notice-warn"
+    extra = ""
+    if status in ("closed", "saved_closed") and row:
+        sid = esc(row.get("staging_id", ""))
+        extra = (
+            '<form method="POST" action="/today/linkedin/discard" style="margin-top:10px">'
+            f'<input type="hidden" name="staging_id" value="{sid}">'
+            '<button class="btn btn-secondary" style="margin-top:0">Discard this row</button>'
+            '</form>'
+        )
+    return f'<div class="notice {cls}">{esc(message)}</div>{extra}'
+
+
+def render_receive_page() -> str:
+    """GET /linkedin/receive -- the tab the bookmarklet opens. Reads the payload
+    from the URL fragment, strips it from the address bar, POSTs it to
+    /linkedin/receive-jd (which saves the JD and ingests it), shows the
+    outcome, tells /today to refresh, and on a clean ingest closes itself (it
+    was opened by script, so it may)."""
+    return page("Send JD", """
+<div class="card">
+  <div id="nr-result"><div class="notice notice-info">Saving and ingesting the JD… (scoring takes
+    up to a minute)</div></div>
+  <p style="color:#888;font-size:12px;margin-top:10px">
+    You can close this tab; the ingest finishes either way.
+    <a href="/today?open=linkedin_ingest">Back to /today</a>
+  </p>
+</div>
+<script>
+(function () {
+  var out = document.getElementById('nr-result');
+  var warn = function (m) {
+    out.innerHTML = '';
+    var d = document.createElement('div');
+    d.className = 'notice notice-warn';
+    d.textContent = m;
+    out.appendChild(d);
+  };
+  var raw = location.hash.slice(1);
+  try { history.replaceState(null, '', location.pathname); } catch (e) {}
+  var p;
+  try { p = JSON.parse(decodeURIComponent(raw)); } catch (e) {
+    warn('No JD in this link. Click the Send JD bookmarklet on a LinkedIn job page.');
+    return;
+  }
+  fetch('/linkedin/receive-jd', {
+    method: 'POST',
+    headers: {'Content-Type': 'application/json'},
+    body: JSON.stringify(p)
+  }).then(function (r) { return r.json(); }).then(function (d) {
+    out.innerHTML = d.html || '';
+    try {
+      new BroadcastChannel('nextrole-linkedin').postMessage(
+        {type: 'jd-received', staging_id: d.staging_id || '', status: d.status});
+    } catch (e) {}
+    // Close only on a clean ingest; a discard, closed job or error needs the
+    // operator to read it.
+    if (d.status === 'ingested') { setTimeout(function () { window.close(); }, 1200); }
+  }).catch(function (e) {
+    warn('Could not reach next-role: ' + e + '. The JD is on your clipboard; paste it into the row on /today.');
+  });
+})();
+</script>""")
+
+
+def staged_sort_key(row: dict) -> str:
+    """Sort key for newest-alert-first display: ``alert_received_at``, else
+    ``fetched_at`` (rows staged before the alert date existed). Both are ISO
+    UTC timestamps, so they compare correctly as strings. Rows with neither
+    sort last."""
+    return row.get("alert_received_at") or row.get("fetched_at") or ""
+
+
 def staged_alert_label(row: dict) -> str:
     """Human label for staged_alert_age, e.g. 'Alert received Dec 14 (2d ago)'."""
     age = staged_alert_age(row)
@@ -1278,7 +1634,7 @@ def fetch_jd_for_staged(staging_id: str) -> tuple[bool, str]:
             "LinkedIn rate-limited this fetch (429). This doesn't mean the job "
             f"is closed. This job's Fetch JD unlocks in "
             f"{_fmt_countdown(LINKEDIN_429_COOLDOWN_SECONDS)}; other jobs aren't "
-            "affected. Paste the JD manually if you need it sooner."
+            "affected. Or use the Send JD bookmarklet, which isn't rate-limited."
         )
     if reason == "http_error":
         return False, "HTTP error from LinkedIn. Try again, or paste manually."
@@ -1338,6 +1694,11 @@ STYLE = """
   .notice-ok   { background: #e6f4ec; color: #1a5c2e;
                  border: 0.5px solid rgba(26,92,46,0.3); }
   .notice-inline { margin: 8px 0; }
+  .bm-install { display: flex; align-items: center; gap: 10px; margin: 10px 0;
+                font-size: 11px; color: #666; }
+  .bm-link    { flex: none; font-size: 12px; padding: 4px 10px; border-radius: 4px;
+                background: #e6f1fb; color: #0c447c; text-decoration: none;
+                border: 0.5px dashed rgba(46,117,182,0.5); cursor: grab; }
   .pipeline { margin-top: 8px; }
   .job-row { display: flex; align-items: center; gap: 12px;
              padding: 8px 0; border-bottom: 0.5px solid rgba(0,0,0,0.08); }
@@ -3986,6 +4347,7 @@ def render_linkedin_body(view: str = "default") -> str:
         '</form>'
         '</div>'
     )
+    parts.append(render_bookmarklet_install())
 
     staged = load_staged_emails()
     if not staged:
@@ -4058,6 +4420,10 @@ def render_linkedin_body(view: str = "default") -> str:
         parts.append('<p class="section-placeholder">Nothing to show in this view.</p>')
         return "\n".join(parts)
 
+    # Newest alert first. Sorted before the cap so a long list shows the newest
+    # rows, not the oldest. Stable, so jobs from one alert keep the email's order.
+    visible.sort(key=staged_sort_key, reverse=True)
+
     capped  = visible[:RENDER_ROW_CAP]
     overage = len(visible) - len(capped)
 
@@ -4065,6 +4431,10 @@ def render_linkedin_body(view: str = "default") -> str:
         flash, {f"row-{r.get('staging_id', '')}" for r in capped})
     parts[flash_idx] = _flash_notice_html(top_flash)
 
+    parts.append(
+        '<div id="nr-jd-arrived" class="notice notice-info" style="display:none">'
+        'A JD arrived from the bookmarklet. <a href="javascript:location.reload()">'
+        'Reload</a> to see it (not done automatically while you were typing).</div>')
     parts.append('<div class="staged-list">')
     for row in capped:
         notice = ""
@@ -4121,6 +4491,33 @@ def render_linkedin_body(view: str = "default") -> str:
       }, 3000);
     });
   });
+
+  // "open ↗" opens LinkedIn with window.open, not a plain target=_blank link:
+  // a script-opened tab may be closed by script, which is what lets the
+  // bookmarklet's result page close itself. noopener keeps LinkedIn from
+  // reaching back into this page.
+  document.querySelectorAll('a[data-nr-open]').forEach(function (a) {
+    a.addEventListener('click', function (e) {
+      e.preventDefault();
+      window.open(a.href, '_blank', 'noopener');
+    });
+  });
+
+  // The bookmarklet's result page announces each save. Refresh to show the JD
+  // (scroll position is restored above) -- unless you're typing in a field,
+  // where a reload would lose your edits; then just say a JD arrived.
+  try {
+    new BroadcastChannel('nextrole-linkedin').onmessage = function () {
+      var el = document.activeElement;
+      if (el && (el.tagName === 'TEXTAREA' || el.tagName === 'INPUT')) {
+        var b = document.getElementById('nr-jd-arrived');
+        if (b) { b.style.display = 'block'; }
+        return;
+      }
+      try { sessionStorage.setItem(SCROLL_KEY, String(window.scrollY)); } catch (e) {}
+      location.reload();
+    };
+  } catch (e) {}
 
   // Post-429 cooldown: tick each greyed-out Fetch JD button (only rows that
   // got a 429) down to zero, then unlock it. Each button has its own deadline,
@@ -4229,7 +4626,7 @@ def render_staged_row(row: dict, view: str = "default", notice: str = "") -> str
             <input name="posted" placeholder="YYYY-MM-DD (optional)">
           </div>
         </div>
-        <label>Apply URL <a href="{apply_url}" target="_blank" class="apply-link">open ↗</a></label>
+        <label>Apply URL <a href="{apply_url}" target="_blank" class="apply-link" data-nr-open>open ↗</a></label>
         <input name="apply_url" value="{apply_url}">
         <label>{jd_label}</label>
         {jd_textarea}
@@ -5842,6 +6239,16 @@ def daily_checklist_page(open_section: str | None = None, view: str = "default",
 
 class Handler(BaseHTTPRequestHandler):
 
+    # Per-socket timeout (seconds). The server is single-threaded, and browsers
+    # open speculative "preconnect" sockets that never send a request; without a
+    # timeout the server sits in readline() on one of those and every real
+    # request queues behind it until the browser gives up on the socket -- the
+    # bookmarklet's receive tab "hung" until clicked again. With it, an idle
+    # socket is dropped after HANDLER_SOCKET_TIMEOUT and the queue moves on.
+    # Real localhost requests send their bytes immediately, so this never cuts
+    # one off; it applies to socket I/O only, not to a slow ingest subprocess.
+    timeout = HANDLER_SOCKET_TIMEOUT
+
     def log_message(self, fmt, *args):
         pass  # suppress default access log
 
@@ -5865,6 +6272,9 @@ class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
         parsed = urlparse(self.path)
         path   = parsed.path
+        if path == "/linkedin/receive":
+            self.send_html(render_receive_page())
+            return
         if path == "/":
             self.send_html(ingest_form())
         elif path == "/today":
@@ -5958,6 +6368,36 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_POST(self):
         path = urlparse(self.path).path
+
+        # ── Bookmarklet: JD sent from the operator's own LinkedIn tab ────────
+        # Posted by the /linkedin/receive page (same origin). The shared token
+        # is the gate: any site can open the receive page with a crafted
+        # fragment, but not with the secret that only the installed bookmark
+        # (and /today) carries.
+        if path == "/linkedin/receive-jd":
+            body   = self._read_json_body()
+            token  = str(body.get("token") or "")
+            if not hmac.compare_digest(token, bookmarklet_token()):
+                self.send_json({"status": "rejected", "staging_id": "", "html": (
+                    '<div class="notice notice-warn">Rejected: this bookmark is out of '
+                    'date or not from next-role. Drag a fresh Send JD link from '
+                    '/today to your bookmarks bar.</div>')}, status=403)
+                return
+            job_id = str(body.get("job_id") or "").strip()
+            if not job_id.isdigit():
+                self.send_json({"status": "bad_request", "staging_id": "", "html": (
+                    '<div class="notice notice-warn">No LinkedIn job id in the '
+                    'request.</div>')}, status=400)
+                return
+            status, row, msg = receive_bookmarklet_jd(
+                job_id, str(body.get("jd_text") or "").strip(), bool(body.get("closed")))
+            self.send_json({
+                "status":     status,
+                "staging_id": (row or {}).get("staging_id", ""),
+                "message":    msg,
+                "html":       render_receive_jd_result(status, row, msg),
+            })
+            return
 
         # ── /answer-questions/* — JSON in, JSON out ─────────────────────────
         if path == "/answer-questions/add":
