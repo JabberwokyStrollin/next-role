@@ -15,6 +15,13 @@ processed-Message-ID list in data/inbox_scan_state.json — every message whose
 body it examined, matched or not — so reading mail in your own client neither
 hides matches from us nor is changed by us, and a re-scan does no repeat work.
 
+Identified replies are moved out of the inbox (mail_archive.py): rejections
+right away, anything you may need to act on once its match has been handled.
+
+"Application limit reached" emails aren't staged: they set a timer that hides the
+company from the apply queue for the period the email states
+(config.record_company_hold), then move to the response archive.
+
 Credentials via the same env vars as linkedin_fetch.py:
     NEXTROLE_IMAP_HOST          (e.g. imap.gmail.com)
     NEXTROLE_IMAP_USER          (full email address)
@@ -51,10 +58,12 @@ from config import (
     APPLICATION_TRACKER_PATH,
     INBOX_SCAN_WINDOW_DAYS,
     classify_inbox_email,
+    detect_application_limit,
     is_ats_sender,
     load_json,
     looks_like_recruiting_mail,
     now_utc,
+    record_company_hold,
     save_json,
 )
 # Reuse the IMAP credential loader, socket timeout and batched header peek so
@@ -68,6 +77,8 @@ from linkedin_fetch import (
     _since_date,
     get_creds,
 )
+from update_status import append_log
+from mail_archive import RESPONSE_ARCHIVE_FOLDER, archive_responses, select_folder
 
 ROOT          = Path(__file__).parent.parent
 DATA_DIR      = ROOT / "data"
@@ -98,24 +109,41 @@ def save_matches(rows: list[dict]) -> None:
     save_json(INBOX_MATCHES, rows)
 
 
-def load_processed_ids() -> set[str]:
+def _load_state_ids(field: str) -> set[str]:
     if not INBOX_STATE.exists():
         return set()
     try:
         data = json.loads(INBOX_STATE.read_text(encoding="utf-8"))
-        return set(data.get("processed_message_ids", []))
+        return set(data.get(field, []))
     except Exception:
         return set()
+
+
+def _save_state(processed: set[str], pending_archive: set[str]) -> None:
+    INBOX_STATE.write_text(
+        json.dumps({"processed_message_ids": sorted(processed),
+                    "pending_archive_ids": sorted(pending_archive)}, indent=2),
+        encoding="utf-8",
+    )
+
+
+def load_processed_ids() -> set[str]:
+    return _load_state_ids("processed_message_ids")
+
+
+def load_pending_archive_ids() -> set[str]:
+    """Identified replies not yet moved to RESPONSE_ARCHIVE_FOLDER."""
+    return _load_state_ids("pending_archive_ids")
+
+
+def save_pending_archive_ids(ids: set[str]) -> None:
+    _save_state(load_processed_ids(), ids)
 
 
 def add_processed_ids(new_ids: set[str]) -> None:
     if not new_ids:
         return
-    existing = load_processed_ids() | new_ids
-    INBOX_STATE.write_text(
-        json.dumps({"processed_message_ids": sorted(existing)}, indent=2),
-        encoding="utf-8",
-    )
+    _save_state(load_processed_ids() | new_ids, load_pending_archive_ids())
 
 
 def load_open_applications() -> list[dict]:
@@ -366,7 +394,83 @@ def build_match(app: dict, from_header: str, subject: str, received: str,
     }
 
 
+# ── Archiving ─────────────────────────────────────────────────────────────────
+
+def archivable_ids(pending: set[str], matches: list[dict],
+                   open_apps: list[dict]) -> set[str]:
+    """The pending replies that may leave the inbox now.
+
+    A rejection needs nothing from you, so it goes immediately. Any other signal
+    (interview, offer, needs_reply) is held while its match is still awaiting
+    review on /today, i.e. staged against an open application — a recruiter's
+    question must not vanish from the inbox before you've answered it."""
+    open_ids = {a.get("application_id") for a in open_apps}
+    held = {m.get("message_id") for m in matches
+            if m.get("email_status", m.get("suggested_status")) != "rejected"
+            and m.get("application_id") in open_ids}
+    return pending - held
+
+
+# ── Application-limit emails ──────────────────────────────────────────────────
+
+def apply_application_limit(app: dict, subject: str, body: str, received: str,
+                            key: str, dry_run: bool = False) -> bool | None:
+    """Handle an "application limit reached" email from ``app``'s company.
+
+    Returns None if it isn't one, True if its timer is set (the email can be
+    archived), False if it states no usable period — then nothing is set and the
+    email stays in the inbox. Prints ``LIMIT:`` / ``LIMIT WARNING:`` lines that
+    serve.py shows on /today."""
+    found = detect_application_limit(subject, body)
+    if found is None:
+        return None
+    days, evidence = found
+    name = app.get("company_name") or "?"
+    if not days or not received or not app.get("company_id"):
+        print(f"LIMIT WARNING: {name} says you've reached its application limit, but "
+              "no time period could be read. No timer set; the email is in your inbox.")
+        return False
+    if dry_run:
+        print(f"    limit: {name} — {days} days from {received}")
+        return True
+    hold, changed = record_company_hold(
+        app["company_id"], name, received, days, evidence, key)
+    if changed:
+        append_log({
+            "event_type":  "company_hold_set",
+            "entity_type": "company",
+            "entity_id":   app["company_id"],
+            "detail":      f"{name}: employer application limit until {hold['until']} "
+                           f"({days} days from {received}).",
+        })
+        print(f"LIMIT: {name} hidden until {hold['until']}")
+    return True
+
+
 # ── IMAP scan ─────────────────────────────────────────────────────────────────
+
+def _window_batches(M: imaplib.IMAP4, since: str, n_open: int):
+    """Yield batches of message numbers received since ``since``, from INBOX and
+    then the response archive (so `--reset` / `--recheck` still reach replies
+    already moved there). Each batch must be consumed before the next is
+    requested: the numbers are only valid while their folder is selected."""
+    for folder in ("INBOX", RESPONSE_ARCHIVE_FOLDER):
+        if not select_folder(M, folder):
+            if folder == "INBOX":
+                print("ERROR: could not open INBOX")
+                sys.exit(2)
+            continue  # archive folder not created yet
+        typ, data = M.search(None, "SINCE", since)
+        if typ != "OK":
+            print(f"ERROR: IMAP search failed ({typ})")
+            M.logout()
+            sys.exit(2)
+        uids = data[0].split() if data and data[0] else []
+        print(f"  {folder}: {len(uids)} message(s) since {since}; matching against "
+              f"{n_open} open application(s)")
+        for start in range(0, len(uids), HEADER_BATCH_SIZE):
+            yield uids[start:start + HEADER_BATCH_SIZE]
+
 
 def scan_via_imap(window_days: int, dry_run: bool = False,
                   recheck: bool = False) -> int:
@@ -380,6 +484,7 @@ def scan_via_imap(window_days: int, dry_run: bool = False,
     again — the fix would only ever apply to mail that hasn't arrived yet.
     Already-staged matches are still skipped, so nothing duplicates."""
     open_apps = load_open_applications()
+    all_apps  = load_json(APPLICATION_TRACKER_PATH)
     if not open_apps:
         print("No open applications to match against.")
         print("SCANNED: 0")
@@ -403,25 +508,14 @@ def scan_via_imap(window_days: int, dry_run: bool = False,
         print(f"ERROR: IMAP login failed: {e}")
         sys.exit(2)
 
-    M.select("INBOX")
-    since = _since_date(window_days)
-    typ, data = M.search(None, "SINCE", since)
-    if typ != "OK":
-        print(f"ERROR: IMAP search failed ({typ})")
-        M.logout()
-        sys.exit(2)
-    uids = data[0].split() if data and data[0] else []
-    print(f"  {len(uids)} message(s) since {since}; matching against "
-          f"{len(open_apps)} open application(s)")
-
     new_matches: list[dict] = []
     new_processed: set[str] = set()
+    limit_keys: set[str] = set()     # limit emails whose timer is set
 
     # Headers in batches — BODY.PEEK never sets \Seen. Bodies stay per-message:
     # batching them saves little (they're transfer-bound, ~0.35s either way);
     # what keeps them cheap is not re-examining them on the next scan.
-    for start in range(0, len(uids), HEADER_BATCH_SIZE):
-        batch   = uids[start:start + HEADER_BATCH_SIZE]
+    for batch in _window_batches(M, _since_date(window_days), len(open_apps)):
         headers = _fetch_header_batch(M, batch)
 
         for uid in batch:
@@ -439,8 +533,10 @@ def scan_via_imap(window_days: int, dry_run: bool = False,
                 continue
 
             # Cheap company match on headers before pulling the full body.
+            # A limit email is about the company, so closed applications count.
+            pool = all_apps if detect_application_limit(subject, "") else open_apps
             header_candidates = [
-                a for a in open_apps
+                a for a in pool
                 if applied_by(a, received)
                 and company_matches(a.get("company_name", ""), from_hdr, subject)
             ]
@@ -467,6 +563,12 @@ def scan_via_imap(window_days: int, dry_run: bool = False,
             if not app:
                 continue
 
+            limit = apply_application_limit(app, subject, body, received, key, dry_run)
+            if limit is not None:
+                if limit:
+                    limit_keys.add(key)
+                continue
+
             status, reason, evidence = classify_inbox_email(subject, body, from_hdr)
             if not status:
                 continue  # matched a company but no rejection/interview signal
@@ -476,17 +578,27 @@ def scan_via_imap(window_days: int, dry_run: bool = False,
             print(f"    match: {app.get('company_name')} — {status}"
                   f"{('/' + reason) if reason else ''} · {subject[:60]}")
 
-    try:
-        M.logout()
-    except Exception:
-        pass
-
     if not dry_run:
         if new_matches:
             matches.extend(new_matches)
             save_matches(matches)
         # Written even with zero matches — that's what keeps the next scan cheap.
         add_processed_ids(new_processed)
+        pending = load_pending_archive_ids() | {m["message_id"] for m in new_matches} | limit_keys
+        save_pending_archive_ids(pending)
+        # Only after matches are safely on disk. A failure here is a warning:
+        # the ids stay pending, so the next scan retries the move.
+        ready = archivable_ids(pending, matches, open_apps)
+        try:
+            print(f"ARCHIVED: {archive_responses(M, ready)}")
+            save_pending_archive_ids(pending - ready)
+        except (OSError, imaplib.IMAP4.error) as e:
+            print(f"ARCHIVE WARNING: {e}")
+
+    try:
+        M.logout()
+    except Exception:
+        pass
 
     print(f"SCANNED: {len(new_matches)}")
     return len(new_matches)

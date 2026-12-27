@@ -10,7 +10,7 @@ import json
 import shutil
 from dataclasses import dataclass
 from pathlib import Path
-from datetime import date, datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 
 import yaml
 
@@ -37,6 +37,9 @@ DATA_DIR.mkdir(exist_ok=True)
 # ─── KV file paths ────────────────────────────────────────────────────────────
 
 COMPANY_REGISTRY_PATH    = DATA_DIR / "company_registry.json"
+# Employer-stated "application limit" timers. Its own file, not a registry field:
+# company research rewrites registry records and would drop it.
+COMPANY_HOLDS_PATH       = DATA_DIR / "company_holds.json"
 JOB_PIPELINE_PATH        = DATA_DIR / "job_pipeline.json"
 APPLICATION_TRACKER_PATH = DATA_DIR / "application_tracker.json"
 PROCESS_LOG_PATH         = DATA_DIR / "process_log.json"
@@ -1976,6 +1979,60 @@ def _strip_quoted_reply(body: str) -> str:
     return "\n".join(l for l in cut.splitlines() if not l.lstrip().startswith(">"))
 
 
+# ─── "Application limit reached" detection ───────────────────────────────────
+#
+# Some employers cap applications per candidate ("you've reached the maximum
+# number of four applications allowed within a 30-day timeframe"). That's a fact
+# about the COMPANY, not the status of one application, so it is detected apart
+# from classify_inbox_email and becomes a hold (see record_company_hold).
+# "Reached/exceeded" is required: a policy footer that merely states the cap must
+# not start a timer.
+_APPLICATION_LIMIT_PATTERNS: list[_re.Pattern] = [
+    _re.compile(r"\bapplications?\s+limit\s+(?:has\s+been\s+|was\s+)?(?:reached|exceeded|met)\b", _re.I),
+    _re.compile(r"\b(?:reached|exceeded|hit|met)\b[^.!?\n]{0,40}\bapplications?\s+limit\b", _re.I),
+    _re.compile(r"\b(?:reached|exceeded|hit|met)\b[^.!?\n]{0,40}\b(?:maximum|limit)\b[^.!?\n]{0,40}\bapplications\b", _re.I),
+]
+_LIMIT_HYPOTHETICAL_LEAD_RE = _re.compile(
+    r"\b(?:if|once|when|after|until|unless|should|have\s+not|haven't)\b[^.!?\n]{0,40}$", _re.I)
+
+# A duration only counts in a sentence about applying, and never in one about
+# keeping data ("we retain applications for 24 months").
+_LIMIT_CONTEXT_RE = _re.compile(
+    r"\b(?:limit|maximum|re-?apply|apply(?:ing)?|applications?|window|time\s?frame)\b", _re.I)
+_LIMIT_NOISE_RE = _re.compile(r"\b(?:retain|retention|privacy|personal\s+data|on\s+file)\b", _re.I)
+_NUMBER_WORDS = {w: i for i, w in enumerate(
+    "one two three four five six seven eight nine ten eleven twelve".split(), 1)}
+_LIMIT_PERIOD_RE = _re.compile(
+    r"\b(\d{1,3}|" + "|".join(_NUMBER_WORDS) + r")(?:\s*\(\d+\))?[\s-]+"
+    r"(?:calendar[\s-]+|consecutive[\s-]+)?(day|week|month|year)s?\b", _re.I)
+# Months round up: a day late costs nothing, a day early wastes an application.
+_PERIOD_DAYS = {"day": 1, "week": 7, "month": 31, "year": 365}
+
+
+def detect_application_limit(subject: str, body: str) -> tuple[int | None, str] | None:
+    """If the email says you've hit the employer's application limit, return
+    ``(days, evidence)``; otherwise None.
+
+    ``days`` is the period the email states — the longest, if it states several —
+    or None when it states none. A missing period is never guessed: the caller
+    reports it and leaves the email for the operator."""
+    text = f"{subject or ''}\n{body or ''}"
+    ev = _first_match_evidence(text, _APPLICATION_LIMIT_PATTERNS,
+                               skip_lead_re=_LIMIT_HYPOTHETICAL_LEAD_RE)
+    if not ev:
+        return None
+    days, period_ev = None, ev
+    for sentence in _re.split(r"[.!?\n]+", text):
+        if not _LIMIT_CONTEXT_RE.search(sentence) or _LIMIT_NOISE_RE.search(sentence):
+            continue
+        for m in _LIMIT_PERIOD_RE.finditer(sentence):
+            n = _NUMBER_WORDS.get(m.group(1).lower()) or int(m.group(1))
+            d = n * _PERIOD_DAYS[m.group(2).lower()]
+            if d and (days is None or d > days):
+                days, period_ev = d, " ".join(sentence.split())
+    return days, period_ev[:200]
+
+
 def classify_inbox_email(subject: str, body: str,
                          from_header: str = "") -> tuple[str | None, str | None, str]:
     """
@@ -2591,8 +2648,12 @@ def composite_score_pre_research(job: dict) -> int:
 # "In-flight" means status in IN_FLIGHT_STATUSES with no response_date yet.
 # A rejection / interview / withdraw / offer flips the status (and/or sets
 # response_date in update_status.cmd_status), which immediately frees the slot
-# — there is no time-based cooldown. ``ghosted`` is intentionally excluded so
-# silently-dead applications give the slot back.
+# — our own throttle has no time-based cooldown. ``ghosted`` is intentionally
+# excluded so silently-dead applications give the slot back.
+#
+# Second rule: hide companies whose OWN application limit you've hit, until the
+# date their email implies (COMPANY_HOLDS_PATH). That date is the employer's
+# stated policy, not a cooldown of ours, and it expires by itself.
 #
 # Surfaces that call this:
 #   - serve.py:render_cover_letters_body (the web UI's apply queue)
@@ -2623,16 +2684,52 @@ IN_FLIGHT_STATUSES: frozenset[str] = frozenset({
 })
 
 
-def company_block_reason(company_id: str | None, apps: list[dict]) -> str | None:
+def active_company_holds(holds: list[dict]) -> list[dict]:
+    """Holds still running today. The ``until`` date itself is open again."""
+    today = date.today().isoformat()
+    return [h for h in holds if (h.get("until") or "") > today]
+
+
+def record_company_hold(company_id: str, company_name: str, received: str,
+                        days: int, evidence: str, message_id: str) -> tuple[dict, bool]:
+    """Store the hold implied by a limit email: ``received`` + ``days``. One row
+    per company; the later end date wins, so re-reading an old email can't
+    shorten a running hold. Returns ``(hold, changed)``."""
+    until = (date.fromisoformat(received) + timedelta(days=days)).isoformat()
+    holds = load_json(COMPANY_HOLDS_PATH)
+    old   = next((h for h in holds if h.get("company_id") == company_id), None)
+    if old and (old.get("until") or "") >= until:
+        return old, False
+    hold = {
+        "company_id":   company_id,
+        "company_name": company_name,
+        "until":        until,
+        "stated_days":  days,
+        "received":     received,
+        "evidence":     evidence,
+        "message_id":   message_id,
+        "recorded_at":  now_utc(),
+    }
+    save_json(COMPANY_HOLDS_PATH, [h for h in holds if h is not old] + [hold])
+    return hold, True
+
+
+def company_block_reason(company_id: str | None, apps: list[dict],
+                         holds: list[dict]) -> str | None:
     """
     Return a short reason string if a company should be hidden from apply
     surfaces, or None if it can be shown.
 
     A company is blocked when MAX_ACTIVE_APPS_PER_COMPANY or more applications
-    at it are in-flight (status in IN_FLIGHT_STATUSES, no response_date).
+    at it are in-flight (status in IN_FLIGHT_STATUSES, no response_date), or
+    while an employer-stated application limit is running (``holds``, the
+    contents of COMPANY_HOLDS_PATH).
     """
     if not company_id:
         return None
+    for h in active_company_holds(holds):
+        if h.get("company_id") == company_id:
+            return f"employer application limit until {h['until']}"
     active = sum(
         1 for a in apps
         if a.get("company_id") == company_id

@@ -79,7 +79,8 @@ SETUP.md.
    rejection and interview-request emails from the last 14 days (via IMAP),
    matches them to your open applications, and stages one-click status
    suggestions — you review and Apply/Dismiss each; nothing changes
-   automatically. It never marks your mail read (see *Mailbox scan* below).
+   automatically. It never marks your mail read, and it files identified
+   replies out of your inbox (see *Mailbox scan* and *Inbox archiving* below).
    It also flags **Needs reply** — a real person asking a clarifying question
    ("are you open to relocating to Ireland?", sponsorship, salary, notice
    period). Those sort to the top of the staged list with an amber badge and no
@@ -93,6 +94,7 @@ SETUP.md.
    you like. The fetch takes every alert from the last 14 days whether
    or not you've already opened it, and never marks mail read
    (`python scripts/linkedin_fetch.py --window-days N` to look further back).
+   Harvested alerts then move out of your inbox (see *Inbox archiving* below).
    Each row shows when its alert arrived. If LinkedIn rate-limits a JD
    fetch (HTTP 429), that row's **Fetch JD** button greys out with a
    1-minute countdown and unlocks itself; other rows can still be fetched.
@@ -197,7 +199,9 @@ python run.py --auto-cl --top 3
 > --cover-letters` hide any company that already has
 > `MAX_ACTIVE_APPS_PER_COMPANY` (default 3) in-flight applications. Once
 > a status moves to a terminal state (or `response_date` is set), the
-> slot frees immediately — there is no time-based cooldown. The rule
+> slot frees immediately — there is no time-based cooldown. A company is
+> also hidden while its own application limit is running (see *Application
+> limits* below). The rule
 > lives in `scripts/config.py:company_block_reason`; see `CLAUDE.md`
 > for the SSOT convention.
 
@@ -270,6 +274,39 @@ Applications with no response after 21 days (`GHOSTED_DAYS` in
 or open `/today`, which also frees the company's throttle slot. There
 is no time-based cooldown — the slot is gated entirely on application
 status.
+
+### Inbox archiving
+
+To keep the inbox clear, next-role moves mail it has finished with into two
+folders, which Gmail shows as labels nested under **next-role**. Both are
+created automatically, and moved mail keeps its read/unread state.
+
+| Folder | What goes there | When |
+|---|---|---|
+| `next-role/LinkedIn Archive` | Alerts whose jobs were harvested | End of each LinkedIn fetch |
+| `next-role/Response Archive` | Rejections and *Application Limit Reached* notices | End of the inbox scan that finds them |
+| `next-role/Response Archive` | Interview, offer and *needs reply* mail | First scan after you Apply/Dismiss the match, or the application closes |
+
+"Harvested" means the jobs reached the `/today` list, not that you ingested each
+one. Alerts next-role never read, or couldn't parse, stay in the inbox. If a
+move fails, the fetch or scan still succeeds, `/today` shows a warning, and the
+next run retries. Both tools also read their archive folder, so `--reset` and
+`--recheck` still find archived mail.
+
+### Application limits
+
+Some employers cap how often you can apply ("you've reached the maximum number
+of four applications allowed within a 30-day timeframe"). When the inbox scan
+finds one of these, it hides that company from the apply queue until the email's
+date plus the period it states, and archives the email. This happens without a
+review step. The apply queue lists each hidden company and its return date, and
+the company comes back by itself. Its jobs stay in the pipeline and on
+`/job/<id>`.
+
+A newer notice extends the timer; an older one never shortens it. If the email
+states no period, no timer is set, the email stays in your inbox, and `/today`
+says so. To lift a timer early, delete the company's entry from
+`data/company_holds.json`.
 
 ### Mailbox scan (rejections & interview requests)
 
@@ -626,6 +663,7 @@ scripts/
   prefilter_staged.py   — relaxed pre-filter for LinkedIn-staged rows
   linkedin_fetch.py     — IMAP fetch of LinkedIn job-alert emails
   inbox_scan.py         — IMAP scan for rejection / interview replies to open applications
+  mail_archive.py       — moves harvested alerts + identified replies out of the inbox
   discard_ledger.py     — inspect/backfill/reset the crawl's discard ledger
   drills.py             — generate interview-prep code drills (Java/Python) + review attempts (Sonnet)
   study_drills.py       — daily Algorithm + Interview drills from the profile/ reference banks

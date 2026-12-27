@@ -54,6 +54,7 @@ from config import (  # noqa: E402
     RESEARCH_QUEUE_MIN_SCORE,
     NODE_MISSING_MSG,
     resolve_node,
+    COMPANY_HOLDS_PATH,
     company_block_reason,
     already_applied_block_reason,
     composite_score,
@@ -323,13 +324,14 @@ def generate_cover_letters(top_n: int = 5, auto: bool = False) -> None:
     # Company-side eligibility via the COMPANY-FILTER SSOT
     # (config.company_block_reason). Suppress jobs at companies with
     # MAX_ACTIVE_APPS_PER_COMPANY or more in-flight applications.
+    holds      = load_json(COMPANY_HOLDS_PATH)
     scored     = []
     suppressed = 0
     gov_excluded = 0
     already_applied = 0
     for job in raw_eligible:
         company = co_by_id.get(job.get("company_id"))
-        if company_block_reason(job.get("company_id"), apps):
+        if company_block_reason(job.get("company_id"), apps, holds):
             suppressed += 1
             continue
         # Gov-screen fail (tier_a / defense entanglement) is hidden from apply
@@ -356,7 +358,7 @@ def generate_cover_letters(top_n: int = 5, auto: bool = False) -> None:
 
     print(f"\n── Cover letter candidates (top {top_n}, ≤{MAX_ACTIVE_APPS_PER_COMPANY} active apps/co) ──────────")
     if suppressed:
-        print(f"  ({suppressed} suppressed: company already at {MAX_ACTIVE_APPS_PER_COMPANY} active applications)")
+        print(f"  ({suppressed} suppressed: company already at {MAX_ACTIVE_APPS_PER_COMPANY} active applications, or its application limit is running)")
     if already_applied:
         print(f"  ({already_applied} hidden: already applied to that role under another listing)")
     if gov_excluded:

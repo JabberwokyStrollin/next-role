@@ -53,6 +53,7 @@ JSONL logs have no foreign keys to the rest — they're parallel.
 | `comp_estimates.json` | JSON array | Opus-generated comp estimates keyed by `job_id` | `comp_estimate.py` | `/today` cover-letters surface, `/job/<id>` |
 | `process_log.json` | JSON array | Pipeline event log (lifecycle audit trail) | `ingest.py`, `update_status.py`, `comp_estimate.py`, `generate_cl.js`, `scan_no_sponsorship.py`, `scan_foreign_locations.py` | manual inspection |
 | `daily_checklist.json` | JSON object | `/today` UI section-done flags keyed by date | `serve.py` | `serve.py` |
+| `company_holds.json` | JSON array | Employer-stated application-limit timers | `inbox_scan.py` (via `config.record_company_hold`) | `company_block_reason`, `/today` |
 | `email_config.json` | JSON object | LinkedIn IMAP sender allowlist | `linkedin_fetch.py` (auto-creates) | `linkedin_fetch.py` |
 | `email_state.json` | JSON object | Cross-run `seen_message_ids` for IMAP dedup | `linkedin_fetch.py` | `linkedin_fetch.py` |
 | `email_staged.json` | JSON array | Parsed LinkedIn alert jobs awaiting per-row ingest | `linkedin_fetch.py`, `prefilter_staged.py`, `cleanup_staged_jd.py`, `serve.py` | `serve.py` `/today` |
@@ -329,6 +330,9 @@ When the count hits `MAX_ACTIVE_APPS_PER_COMPANY` (3), the company is
 hidden from apply surfaces. Once any of those rows transitions to a
 terminal status (or `response_date` gets set), the slot frees
 immediately — there's no time-based cooldown.
+
+Separately, a company with a running entry in `company_holds.json` is hidden
+until that entry's `until` date.
 
 ### Example
 
@@ -615,6 +619,7 @@ forensics.
 | `job_archived` | `scan_no_sponsorship.py`, `scan_foreign_locations.py`, `scan_stale_jobs.py` (the latter two also via `crawl.crawl`'s end-of-run sweeps; `scan_stale_jobs.py` additionally on every `/today` render via `serve.apply_stale_job_check`) | `"Retroactive archive: JD says no sponsorship (\"...<snippet>...\")."`, `"Retroactive archive: foreign-pinned remote location '...'."`, or `"Expired from pipeline: <n>d un-applied (> <N>d since ingest)."` |
 | `application_logged` | `update_status.cmd_log` | `"Application logged. Method: <m>. Country: <c>. CL v<n>. Score at apply: <s>."` |
 | `application_status_change` | `update_status.cmd_status` | `"Status: <old> → <new>."` |
+| `company_hold_set` | `inbox_scan.apply_application_limit` | `"<name>: employer application limit until <date> (<n> days from <date>)."` `entity_type` is `company`. |
 | `application_reverted` | `update_status.cmd_revert` | `"Application reverted (not actually applied); was status=…"` — a mis-clicked "Mark Applied" undone: the application row is **deleted** and the job returned to `active`. The tracker is reconstructable from this log, which is what makes the deletion safe. |
 | `cover_letter_generated` | `generate_cl.js` | `"Cover letter v<n> generated → <filename>"` |
 | `comp_estimate_generated` | `comp_estimate.py` | `"base target <CUR> <n>; confidence <HIGH\|MED\|LOW>"` |
@@ -713,6 +718,50 @@ Section IDs come from `serve.py:CHECKLIST_SECTIONS`.
     "linkedin_ingest": true
   }
 }
+```
+
+---
+
+## `data/company_holds.json`
+
+**Role.** Timers set by employers' "Application Limit Reached" emails. While one
+is running, `config.company_block_reason` hides the company from apply surfaces.
+Kept out of `company_registry.json` because re-research rewrites those records.
+
+**Lifecycle.**
+
+- **Written** by `config.record_company_hold` during an inbox scan. One row per company; a later `until` replaces the row, an earlier one is ignored.
+- **Expires** by date. Expired rows stay in the file and are ignored.
+- **Lifted early** by deleting the row by hand.
+
+### Schema
+
+| Field | Type | Notes |
+|---|---|---|
+| `company_id` | string | `company_registry.company_id`. |
+| `company_name` | string | For display. |
+| `until` | ISO date | `received` + `stated_days`. The company is available again **on** this date. |
+| `stated_days` | int | Period the email states. Months count as 31 days, years as 365. |
+| `received` | ISO date | The email's `Date`. |
+| `evidence` | string | The sentence the period came from. |
+| `message_id` | string | Message-ID (or `nomid:` key) of the email. |
+| `recorded_at` | ISO datetime | When the scan stored it. |
+
+### Example
+
+```json
+[
+  {
+    "company_id":   "c4a1…",
+    "company_name": "ExampleCo",
+    "until":        "2026-03-03",
+    "stated_days":  30,
+    "received":     "2026-02-01",
+    "evidence":     "you've reached the maximum number of four applications allowed within a 30-day timeframe",
+    "message_id":   "<…@example.com>",
+    "recorded_at":  "2026-02-02T15:00:00+00:00"
+  }
+]
 ```
 
 ---
@@ -922,12 +971,14 @@ later. See `ARCHITECTURE.md` → `inbox_scan.py` "IMAP round-trip budget".
 
 - **Updated** by `inbox_scan.add_processed_ids` at the end of a non-`--dry-run` scan — including a scan that staged **zero** matches.
 - **Cleared** by `inbox_scan.py --reset` (alongside `inbox_matches.json`). This is the way to re-examine old mail after the classifier changes.
+- **`pending_archive_ids`** gains each newly staged match and each application-limit email whose timer was set, and loses it once `mail_archive.archive_responses` has run for it (moved, or no longer in INBOX). Interview / offer / needs-reply mail waits here until its match is handled (`inbox_scan.archivable_ids`).
 
 ### Schema
 
 | Field | Type | Notes |
 |---|---|---|
 | `processed_message_ids` | list[string] | Sorted list of Message-IDs / `nomid:<digest>` keys already examined (staged **or** classified as no-signal). |
+| `pending_archive_ids` | list[string] | Sorted keys of identified replies not yet moved to `next-role/Response Archive`. Absent in files written before archiving existed (read as empty). A `nomid:` key can't be searched for, so that message stays in the inbox. |
 
 ### Example
 
@@ -936,6 +987,9 @@ later. See `ARCHITECTURE.md` → `inbox_scan.py` "IMAP round-trip budget".
   "processed_message_ids": [
     "<CAF...@mail.gmail.com>",
     "nomid:stripeupdateonyourapplication20260720"
+  ],
+  "pending_archive_ids": [
+    "<CAF...@mail.gmail.com>"
   ]
 }
 ```

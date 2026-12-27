@@ -258,6 +258,11 @@ For other providers, swap `NEXTROLE_IMAP_HOST` for your provider's IMAP
 host (e.g. `outlook.office365.com`, `imap.fastmail.com`) and follow that
 provider's app-password flow.
 
+Both features also move finished mail into `next-role/LinkedIn Archive` and
+`next-role/Response Archive`, created on first use (see README *Inbox
+archiving*). This needs a server with IMAP `MOVE` support, which Gmail has;
+without it, mail stays put and `/today` shows a warning.
+
 ### Optional env vars
 
 | Var | Purpose |

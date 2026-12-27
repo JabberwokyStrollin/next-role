@@ -70,6 +70,9 @@ from config import (  # noqa: E402
     REJECTION_REASONS,
     GOV_SCREEN_INTERVIEW_QUESTIONS,
     GOV_SCREEN_FLAG_PENALTY_PCT,
+    COMPANY_HOLDS_PATH,
+    active_company_holds,
+    load_json,
     company_block_reason,
     composite_score,
     composite_score_pre_research,
@@ -821,6 +824,21 @@ _INBOX_SUGGESTION_LABELS = {
     "interview":        "Interview request",
     "offer":            "Offer",
 }
+
+
+def mail_archive_note(output: str) -> str:
+    """Flash suffix for the move mail_archive.py did at the end of a mailbox run."""
+    m = re.search(r"^ARCHIVE WARNING: (.+)$", output, re.M)
+    if m:
+        return f" Emails were not archived ({m.group(1).strip()}); the next run retries."
+    m = re.search(r"^ARCHIVED: (\d+)", output, re.M)
+    return f" Archived {m.group(1)} email(s)." if m and m.group(1) != "0" else ""
+
+
+def application_limit_note(output: str) -> str:
+    """Flash suffix for "application limit" emails handled by an inbox scan."""
+    found = re.findall(r"^LIMIT(?: WARNING)?: (.+)$", output, re.M)
+    return "".join(f" Application limit: {f.strip().rstrip('.')}." for f in found)
 
 
 def run_inbox_scan() -> tuple[bool, int, str]:
@@ -4569,6 +4587,8 @@ def render_cover_letters_body(cl_page: int = 1) -> str:
     co_by_id = load_companies_by_id()
     apps     = load_applications()
 
+    holds    = load_json(COMPANY_HOLDS_PATH)
+
     # Status-side eligibility (job has not yet been applied/archived).
     raw_eligible = [
         j for j in jobs
@@ -4583,7 +4603,7 @@ def render_cover_letters_body(cl_page: int = 1) -> str:
     suppressed   = 0
     sup_applied  = 0
     for j in raw_eligible:
-        if company_block_reason(j.get("company_id"), apps):
+        if company_block_reason(j.get("company_id"), apps, holds):
             suppressed += 1
             continue
         # Gov-screen fail (tier_a / defense entanglement) is hidden too, same
@@ -4605,6 +4625,18 @@ def render_cover_letters_body(cl_page: int = 1) -> str:
     # SSOT: config.apply_queue_order (do not sort by apply_rank_score here).
     eligible = apply_queue_order(eligible, co_by_id)
 
+    # Named, not just counted: this one is dated, and you may want to know when
+    # the company comes back.
+    running = sorted(active_company_holds(holds), key=lambda h: h["until"])
+    if running:
+        parts.append(
+            '<div class="staged-summary"><span class="staged-count">'
+            'Hidden by the employer\'s application limit: '
+            + ", ".join(f'{esc(h.get("company_name") or "?")} until {esc(h["until"])}'
+                        for h in running)
+            + '</span></div>'
+        )
+
     if not eligible:
         parts.append(
             '<p class="section-placeholder">'
@@ -4625,7 +4657,7 @@ def render_cover_letters_body(cl_page: int = 1) -> str:
     n_new   = len(eligible) - n_ready
     suppressed_html = (
         f' · <span class="staged-count">{suppressed} suppressed '
-        f'(≥{MAX_ACTIVE_APPS_PER_COMPANY} active apps at company / gov screen)</span>'
+        f'(≥{MAX_ACTIVE_APPS_PER_COMPANY} active apps at company / employer limit / gov screen)</span>'
         if suppressed else ''
     )
     applied_html = (
@@ -6039,7 +6071,7 @@ class Handler(BaseHTTPRequestHandler):
             view   = staged_view_param(parse_qs(raw))
             ok, n, output = run_linkedin_fetch()
             if ok:
-                set_linkedin_flash("ok", f"Fetched {n} new job(s).")
+                set_linkedin_flash("ok", f"Fetched {n} new job(s).{mail_archive_note(output)}")
             else:
                 tail_lines = [l for l in output.splitlines() if l.strip()][-3:]
                 tail = "; ".join(tail_lines) or "see server log"
@@ -6708,7 +6740,7 @@ class Handler(BaseHTTPRequestHandler):
                 self.rfile.read(length)
             ok, n, output = run_inbox_scan()
             if ok:
-                set_inbox_flash("ok", f"Inbox scan complete — {n} new match(es).")
+                set_inbox_flash("ok", f"Inbox scan complete — {n} new match(es).{application_limit_note(output)}{mail_archive_note(output)}")
             else:
                 tail = "; ".join([l for l in output.splitlines() if l.strip()][-3:])
                 set_inbox_flash("warn", f"Inbox scan failed — {tail or 'see server log'}")
