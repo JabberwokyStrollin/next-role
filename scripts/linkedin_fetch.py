@@ -8,7 +8,7 @@ for the /today UI to render.
 
 Read-flag independence. The server \\Seen flag is neither consulted nor set:
 the search has no UNSEEN term, every fetch uses BODY.PEEK, and no STORE is
-issued. Opening an alert in your mail client therefore can't hide it from us
+issued. Harvested alerts are then moved out of the inbox (mail_archive.py). Opening an alert in your mail client therefore can't hide it from us
 (it used to — the search was UNSEEN-only), and we never change what you've
 read. Dedup is data/email_state.json's Message-ID list alone, the same model
 inbox_scan.py uses.
@@ -43,6 +43,13 @@ from pathlib import Path
 
 import requests
 from bs4 import BeautifulSoup
+
+from mail_archive import (
+    LINKEDIN_ARCHIVE_FOLDER,
+    archive_alerts,
+    quote,
+    select_folder,
+)
 
 ROOT         = Path(__file__).parent.parent
 DATA_DIR     = ROOT / "data"
@@ -480,8 +487,11 @@ def fetch_via_imap(dry_run: bool = False, window_days: int | None = None) -> int
 
     Read state is irrelevant in both directions: the search is SINCE + FROM (no
     UNSEEN), so an alert you already opened is still picked up, and the mailbox
-    is selected read-only with PEEK fetches, so nothing is marked read.
-    ``seen_message_ids`` is the only cross-run dedup."""
+    is read with PEEK fetches, so nothing is marked read.
+    ``seen_message_ids`` is the only cross-run dedup.
+
+    Once state is saved, harvested alerts move to LINKEDIN_ARCHIVE_FOLDER. That
+    folder is searched too, so `--reset` can still re-stage archived alerts."""
     if window_days is None:
         window_days = FETCH_WINDOW_DAYS
     host, user, pw = get_creds()
@@ -505,7 +515,6 @@ def fetch_via_imap(dry_run: bool = False, window_days: int | None = None) -> int
         print(f"ERROR: IMAP login failed: {e}")
         sys.exit(2)
 
-    M.select("INBOX", readonly=True)
     since = _since_date(window_days)
 
     new_jobs        = []
@@ -515,8 +524,14 @@ def fetch_via_imap(dry_run: bool = False, window_days: int | None = None) -> int
     # rows staged before alert_received_at existed pick up their date below.
     dates_by_mid: dict[str, str] = {}
 
-    for sender in senders:
-        typ, data = M.search(None, "SINCE", since, "FROM", f'"{sender}"')
+    for folder, sender in [(f, s) for f in ("INBOX", LINKEDIN_ARCHIVE_FOLDER)
+                           for s in senders]:
+        if not select_folder(M, folder):
+            if folder == "INBOX":
+                print("ERROR: could not open INBOX")
+                sys.exit(2)
+            continue  # archive folder not created yet
+        typ, data = M.search(None, "SINCE", since, "FROM", quote(sender))
         if typ != "OK":
             print(f"  [warn] search failed for {sender}: {typ}")
             continue
@@ -541,7 +556,7 @@ def fetch_via_imap(dry_run: bool = False, window_days: int | None = None) -> int
                 if mid and mid in seen:
                     continue
                 pending.append(uid)
-        print(f"  {sender}: {len(uids)} message(s) since {since}, "
+        print(f"  {folder} / {sender}: {len(uids)} message(s) since {since}, "
               f"{len(pending)} not yet harvested")
 
         for uid in pending:
@@ -586,11 +601,6 @@ def fetch_via_imap(dry_run: bool = False, window_days: int | None = None) -> int
                 new_message_ids.add(mid)
                 seen.add(mid)
 
-    try:
-        M.logout()
-    except Exception:
-        pass
-
     n_backfilled = _backfill_alert_dates(staged, dates_by_mid)
     if n_backfilled:
         print(f"  Backfilled alert date on {n_backfilled} staged row(s)")
@@ -601,6 +611,17 @@ def fetch_via_imap(dry_run: bool = False, window_days: int | None = None) -> int
             save_staged(staged)
         if new_message_ids:
             add_seen_ids(new_message_ids)
+        # Only after the jobs are safely on disk. A failure here is a warning:
+        # the fetch itself succeeded, and the next one retries the move.
+        try:
+            print(f"ARCHIVED: {archive_alerts(M, senders, seen)}")
+        except (OSError, imaplib.IMAP4.error) as e:
+            print(f"ARCHIVE WARNING: {e}")
+
+    try:
+        M.logout()
+    except Exception:
+        pass
 
     print(f"FETCHED: {len(new_jobs)}")
     return len(new_jobs)

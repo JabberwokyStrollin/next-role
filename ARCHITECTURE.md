@@ -32,6 +32,7 @@ Two cross-cutting rules govern most of the code and are referenced throughout:
 - [`scripts/prefilter_staged.py`](#scriptsprefilter_stagedpy) — relaxed pre-filter for staged LinkedIn rows
 - [`scripts/linkedin_fetch.py`](#scriptslinkedin_fetchpy) — IMAP fetch of LinkedIn job-alert emails
 - [`scripts/inbox_scan.py`](#scriptsinbox_scanpy) — IMAP scan for rejection / interview replies to open applications
+- [`scripts/mail_archive.py`](#scriptsmail_archivepy) — moves harvested alerts + identified replies out of the inbox
 - [`scripts/discard_ledger.py`](#scriptsdiscard_ledgerpy) — inspect / backfill / reset the crawl's discard ledger (no Claude)
 - [`scripts/drills.py`](#scriptsdrillspy) — generate interview-prep code drills + review manual attempts (Sonnet)
 - [`scripts/study_drills.py`](#scriptsstudy_drillspy) — daily Algorithm + Interview drills from the `profile/` reference banks (Sonnet, explanations only)
@@ -549,7 +550,23 @@ next. **Never** use for apply-time ranking — see `CLAUDE.md` rule 4.
 - **Parameters:** `job` — a record from `job_pipeline.json`. No company argument.
 - **Returns:** `int` in `[0, PRE_RESEARCH_MAX]`.
 
-#### `company_block_reason(company_id: str | None, apps: list[dict]) -> str | None`
+#### `detect_application_limit(subject, body) -> tuple[int | None, str] | None`
+Detects an employer's "you've reached our application limit" email. Returns
+`(days, evidence)`, with `days=None` when no period is stated, or `None` when it
+isn't one. Requires "reached/exceeded" wording and skips conditional phrasing, so
+a policy footer can't start a timer. Only durations in sentences about applying
+count (never data-retention ones), and the longest wins. Uses
+`_APPLICATION_LIMIT_PATTERNS`, `_LIMIT_HYPOTHETICAL_LEAD_RE`, `_LIMIT_CONTEXT_RE`,
+`_LIMIT_NOISE_RE`, `_LIMIT_PERIOD_RE`, `_NUMBER_WORDS` and `_PERIOD_DAYS`.
+
+#### `record_company_hold(company_id, company_name, received, days, evidence, message_id) -> tuple[dict, bool]`
+Stores `received + days` in `COMPANY_HOLDS_PATH` (`data/company_holds.json`), one
+row per company, later end date wins. Returns `(hold, changed)`.
+
+#### `active_company_holds(holds) -> list[dict]`
+Holds whose `until` is after today.
+
+#### `company_block_reason(company_id: str | None, apps: list[dict], holds: list[dict]) -> str | None`
 **The only company-throttle rule.** Returns a short human-readable reason
 string if the company should be hidden from apply surfaces, or `None` if it
 can be shown.
@@ -557,7 +574,8 @@ can be shown.
 - **Parameters**
   - `company_id` — the company's ID to test (returns `None` immediately if falsy).
   - `apps` — every record from `application_tracker.json`. The function does the company-id filter itself.
-- **Behavior:** counts applications at this company whose status is in `IN_FLIGHT_STATUSES` and which have no `response_date` set. If the count reaches `MAX_ACTIVE_APPS_PER_COMPANY`, returns `f"{n} active applications"`.
+  - `holds` — every record from `company_holds.json`. Required, so no surface can forget it.
+- **Behavior:** counts applications at this company whose status is in `IN_FLIGHT_STATUSES` and which have no `response_date` set. If the count reaches `MAX_ACTIVE_APPS_PER_COMPANY`, returns `f"{n} active applications"`. Checked first: a running employer hold returns `"employer application limit until <date>"`.
 - **Called by:** `serve.py:render_cover_letters_body` and `run.py:generate_cover_letters`. **Not** called by crawl, prefilter, or ingest — those layers are intentionally permissive.
 
 #### `auto_age_application(app: dict) -> bool`
@@ -1714,6 +1732,8 @@ backup failure can't block the daily-checklist page.
 - `set_inbox_flash(kind, text)` / `pop_inbox_flash() -> dict | None` — one-shot flash for the Status-updates inbox actions (rendered by `render_inbox_matches_block`).
 - `inbox_match_suggestion(match, current_status) -> (status, reason)` — resolves a staged match's raw email signal (`email_status`/`email_reason`, with back-compat fallback to legacy `suggested_status`/`suggested_reason`) against the application's **live** status via `config.suggest_status_transition`, so the shown suggestion adapts if status changed between scan and review.
 - `inbox_suggestion_action(status, reason) -> str | None` — maps a resolved suggestion (`recruiter_screen` / `interview` / `offer` / `("rejected", <reason>)`) onto the shared `STATUS_ACTION_MAP` key so applying a match reuses the exact manual status pipeline. `None` for unknown suggestions. `_INBOX_SUGGESTION_LABELS` supplies the human badge/button text.
+- `application_limit_note(output) -> str` — flash suffix from the scan's `LIMIT:` / `LIMIT WARNING:` lines.
+- `mail_archive_note(output) -> str` — flash suffix from the `ARCHIVED:` / `ARCHIVE WARNING:` line of a LinkedIn fetch or inbox scan; empty when nothing moved.
 - `run_inbox_scan() -> tuple[bool, int, str]` — subprocess `inbox_scan.py`; parses `SCANNED: N` from output; returns `(ok, n_new_matches, output)`.
 
 #### Research-now action + flash helpers
@@ -1757,7 +1777,7 @@ backup failure can't block the daily-checklist page.
 - `render_crawl_body() -> str` — crawl-section body with the live status badge.
 - `render_status_updates_body(view='active') -> str` / `render_app_row(app) -> str` — status-updates section + per-app row with status-change buttons. Two sub-tabs: `active` (live applications, excludes ghosted) and `ghosted` (auto-flipped, awaiting the `ghosted_timeout` auto-rejection). `render_app_row` includes the `rejected_interview_failed` button. Prepends `render_inbox_matches_block(apps)`.
 - `render_inbox_matches_block(apps) -> str` / `render_inbox_match_row(m, current_status=None, notice='') -> str` — top-of-section panel for the inbox scanner: a "Scan inbox for replies" button (disabled when `linkedin_env_missing()`), plus any staged matches from `data/inbox_matches.json` whose application is still open, each with a one-click **Apply: <suggestion>** (posts to `/today/inbox/apply`) and **Dismiss** (`/today/inbox/dismiss`). The block passes each match's live application status into the row, which resolves the suggestion via `inbox_match_suggestion`. Rows show company, title, the resolved suggestion badge (recruiter screen / interview / offer / rejection reason), sender/subject, and the evidence snippet. Each row has `id="match-<match_id>"` so an Apply/Dismiss flash can render inside it, above its buttons (`notice`). Staged suggestions only — applying is always an explicit operator action.
-- `render_cover_letters_body(cl_page=1) -> str` — the apply queue, `CL_RENDER_CAP` rows per page (`cl_page` is 1-based, clamped to the valid range) with `render_cl_pager` Prev/Next links above and below. Ranked by `apply_rank_score` (full composite minus the gov-screen `flag` penalty), filtered by `company_block_reason` and `gov_screen_block_reason` (gov/defense `fail` roles hidden). Rows still display the pure composite via `job_score`. Renders the **Applications sent today: X / `DAILY_APPLICATION_GOAL`** meter (from `applications_today_count`), which turns green + shows "✓ goal met" once the goal is reached.
+- `render_cover_letters_body(cl_page=1) -> str` — (also lists companies hidden by an employer application limit, with return dates) the apply queue, `CL_RENDER_CAP` rows per page (`cl_page` is 1-based, clamped to the valid range) with `render_cl_pager` Prev/Next links above and below. Ranked by `apply_rank_score` (full composite minus the gov-screen `flag` penalty), filtered by `company_block_reason` and `gov_screen_block_reason` (gov/defense `fail` roles hidden). Rows still display the pure composite via `job_score`. Renders the **Applications sent today: X / `DAILY_APPLICATION_GOAL`** meter (from `applications_today_count`), which turns green + shows "✓ goal met" once the goal is reached.
 - **Code drills** (`render_drills_body(view='default') -> str`) — the `code_drills` section. **`view` IS the language key** (`java`/`python`; `"default"` and anything unrecognized mean `config.DEFAULT_DRILL_LANGUAGE`), rendered as **language sub-tabs** using the same `lk-views` pattern as the status-updates tabs, each labelled with its count of **active** drills — which is the thing worth knowing before switching, since it's how an unfinished series announces itself. Reads the generated drills from `config.load_drills` and shows: a **drill parts completed today: X / `DAILY_DRILL_GOAL`** meter (counted across **all** languages — a sitting is a sitting), the **current drill on the selected track** (`config.current_drill(drills, language)`), a **series stepper**, and that drill's **current part only** (`config.current_drill_part`) rendered by `drill_comment_block` as a **ready-to-paste class-description comment in the drill's own language** (`//` for Java, `#` for Python) (a readonly `<textarea>` + a "Copy prompt comment" button, self-contained inline JS) — the comment only, no class stub — plus the actions **Finish part N — grade, answer & complete** (primary, one click) / **Open manual-code-drills** / **Grade only (keep working)** / **Generate new <Language> drill prompt**. Every one of those forms carries a hidden `language` field, since `(language, number)` is what identifies a drill. The standalone *mark complete* and *show correct answer* buttons are gone — both are folded into Finish; *Grade only* remains for iterating on feedback before committing the sitting. Review / solve / complete all post the current `part` and `language` alongside `number`. The stepper shows completed parts with a ✓ and their titles, the current part highlighted, and **later parts as "not yet revealed" — numbers only, never titles or prompts**, since naming the upcoming gotcha would hand it over early and put the series back into one sitting. `_render_clarify_block` renders the **Ask about this part** box with the prompt (not with the actions — its value is entirely in the timing) plus any answers so far. Feedback and the grade fall back to `_latest_reviewed_part` when the current part has none of its own — finishing advances the view to the *next* part, which would otherwise hide the grade just earned; the older part's block is badged **completed**. The feedback renders inline, followed by its **grade** (`_render_assessment_html` — a bar per skill plus the idioms actually reached for); its reference solution (once generated) renders in a collapsible **Correct answer** `<details>`. A collapsible **<Language> proficiency** panel (`_render_proficiency_html(language)`) closes the section with that track's profile from `config.drill_proficiency(None, language)`, and states in plain words what the next drill will target, so the targeting is never a black box — scoped per language, so a fresh Python track reads as untargeted no matter how much Java history exists. When `profile/drill_focus_<language>.md` exists, a one-line notice names it: a focus file aimed at a specific interview is invisible otherwise, and an operator who forgot it exists would read its steer as the generator misbehaving. The **Generate** button is labelled *Regenerate* only while no part is banked (matching `drills.generate_drill`'s reroll rule). `run_drill_command(*args)` shells out to `scripts/drills.py` (generate/review/solve, ~15-30s Claude call, 180s timeout); `set_drill_flash`/`pop_drill_flash` back the section's one-shot flash. Nothing here compiles, runs or lints the operator's code — it lives in the sibling `manual-code-drills` project (`config.MANUAL_CODE_DRILLS_DIR`), under `java/` and `python/`.
 - `drill_comment_block(drill, part) -> str` — formats **one part** as a `//`-commented, word-wrapped class-description comment, in the three layers needed to start typing: header (`Drill N: Title — part M of K: Part title`), a **`The drill:`** block carrying the series `premise` (the standing brief, repeated every part), a **`Part M — <title>:`** block with that part's prompt, a numbered **`This sitting:`** block from its `tasks`, then the methods that part introduces (return types omitted, labelled "Methods this part adds" from part 2 on). Legacy parts have no premise or tasks and simply render prompt + interface under `This sitting:`. Comment only — no class stub — so it drops in above whatever class declaration you write, or gets appended when a later part extends an existing class. Later parts are never included. Matches the hand-written Drill1/Drill2 comment style; derived on render from the stored plain-text fields (nothing extra stored).
 - `_fmt_currency(value, currency) -> str` — `"CAD 245,000"` formatting.
@@ -2023,7 +2043,7 @@ the user generates a 16-char app password and points
 
 **Read-flag independence.** The fetch searches `SINCE` (the last
 `FETCH_WINDOW_DAYS` days) + `FROM`, with **no `UNSEEN` term**; it selects the
-mailbox read-only, fetches only with `BODY.PEEK`, and issues no `STORE` — so
+mailbox read-only while harvesting, fetches only with `BODY.PEEK`, and issues no `STORE` — so
 the server `\Seen` flag is neither consulted nor changed, the same model as
 `inbox_scan.py`. It used to search `UNSEEN` only, which meant that opening an
 alert in your mail client before the fetch ran hid it from the pipeline
@@ -2040,6 +2060,11 @@ re-downloaded on every fetch while it stays in the window); a message that
 parses to nothing stays unrecorded, so a parser fix picks it up next time. The
 `--reset` flag clears the local state so every alert in the window is
 re-staged.
+
+**Archiving.** After state is saved, harvested alerts move out of INBOX via
+`mail_archive.archive_alerts`. The fetch searches the archive folder as well as
+INBOX, so `--reset` can still re-stage archived alerts. Prints `ARCHIVED: N`, or
+`ARCHIVE WARNING: <message>` on a failed move, which never fails the fetch.
 
 JD bodies are **not** fetched automatically — LinkedIn soft-banned the
 user when prior runs did bulk JD fetches. The `/today` UI offers a
@@ -2083,7 +2108,7 @@ instead.
 - `get_creds() -> tuple[str, str, str]` — read all three env vars or exit 2 with a helpful message.
 - `_fetch_header_batch(M, seq_nums) -> dict[bytes, bytes]` — one `BODY.PEEK[HEADER.FIELDS (FROM SUBJECT MESSAGE-ID DATE)]` `FETCH` for up to `HEADER_BATCH_SIZE` messages; returns `{sequence_number: raw_header_bytes}`. Messages the server omits are absent and get skipped by the caller. Also used by `inbox_scan.py`.
 - `_since_date(window_days) -> str` — IMAP `SINCE` token (DD-Mon-YYYY), UTC. Also used by `inbox_scan.py`.
-- `fetch_via_imap(dry_run: bool = False, window_days: int | None = None) -> int` — main flow: a `SINCE` + `FROM` search per allowlisted sender (`window_days` defaults to `FETCH_WINDOW_DAYS`), batched header peek to skip Message-IDs already in `seen_message_ids`, then `BODY.PEEK[]` + parse for the rest. Each new staged row gets `alert_received_at` from its email's `Date`; the header peek also collects Message-ID → Date for every alert in the window and calls `_backfill_alert_dates` so older staged rows pick up their date (saved even when no new jobs were found). Never touches `\Seen`. Returns the number of new staged jobs. `dry_run` writes neither the staged list nor the state file. Connects with `timeout=IMAP_TIMEOUT_SECONDS`; an unreachable or stalled server is **fatal** here (prints `ERROR: could not connect to <host>`, exits 2) because there's nothing partial worth reporting.
+- `fetch_via_imap(dry_run: bool = False, window_days: int | None = None) -> int` — main flow: a `SINCE` + `FROM` search per allowlisted sender in INBOX and `LINKEDIN_ARCHIVE_FOLDER` (`window_days` defaults to `FETCH_WINDOW_DAYS`), batched header peek to skip Message-IDs already in `seen_message_ids`, then `BODY.PEEK[]` + parse for the rest. Each new staged row gets `alert_received_at` from its email's `Date`; the header peek also collects Message-ID → Date for every alert in the window and calls `_backfill_alert_dates` so older staged rows pick up their date (saved even when no new jobs were found). Never touches `\Seen`. Returns the number of new staged jobs. `dry_run` writes neither the staged list nor the state file. Connects with `timeout=IMAP_TIMEOUT_SECONDS`; an unreachable or stalled server is **fatal** here (prints `ERROR: could not connect to <host>`, exits 2) because there's nothing partial worth reporting.
 - `reset_seen_state() -> tuple[int, int]` — clear local dedup state and the staged-jobs list so the next fetch re-stages every alert in the window. Returns `(n_local_cleared, n_staged_cleared)`. Local-only: it used to remove `\Seen` on the server too, which stopped being necessary once the fetch stopped depending on that flag.
 - `rehydrate_staged() -> tuple[int, int]` — re-run `_normalize_linkedin_url` over existing staged rows after a parser upgrade. Returns `(n_normalized, n_total)`.
 - `fetch_from_sample(path: Path, dry_run: bool = False) -> int` — parse a local `.eml` file as if it had been fetched. For testing without an IMAP server.
@@ -2123,6 +2148,12 @@ message whose body it examined — see the round-trip budget below), so the scan
 is independent of the server-side read flag: reading mail in your own client
 neither hides matches from the scanner nor is changed by it.
 
+**Archiving.** After matches are saved, identified replies move out of INBOX via
+`mail_archive.archive_responses`. Rejections go at once; other signals wait until
+their match is handled (`archivable_ids`). Prints `ARCHIVED: N`, or `ARCHIVE
+WARNING: <message>` on a failed move, which leaves the ids pending for the next
+scan and never fails this one.
+
 **IMAP round-trip budget.** The scan is network-bound, and `serve.py` gives the
 subprocess 300s. Two properties keep it inside that:
 
@@ -2155,6 +2186,10 @@ subprocess 300s. Two properties keep it inside that:
 
 - `load_matches()` / `save_matches(rows)` — read/write `inbox_matches.json`.
 - `load_processed_ids() -> set[str]` / `add_processed_ids(new_ids)` — the own-dedup Message-ID state.
+- `load_pending_archive_ids() -> set[str]` / `save_pending_archive_ids(ids)` — identified replies awaiting their move. `_load_state_ids(field)` / `_save_state(processed, pending_archive)` are the shared reader/writer, so updating one list never drops the other.
+- `archivable_ids(pending, matches, open_apps) -> set[str]` — which pending replies may leave the inbox: all except non-rejections still staged against an open application, so a recruiter's question can't vanish before it's answered.
+- `apply_application_limit(app, subject, body, received, key, dry_run=False) -> bool | None` — sets the company timer for an application-limit email and logs `company_hold_set`. `None` = not one; `True` = timer set, so archive it; `False` = no readable period, so nothing is set and the email stays in INBOX. Runs before `classify_inbox_email`; never staged for review. Prints `LIMIT:` / `LIMIT WARNING:` lines. When the subject alone shows it's a limit email, `scan_via_imap` matches it against closed applications too.
+- `_window_batches(M, since, n_open)` — generator of message-number batches from INBOX, then `RESPONSE_ARCHIVE_FOLDER`. Consume each batch before requesting the next; the numbers are valid only while their folder is selected.
 - `load_open_applications() -> list[dict]` — applications whose status ∉ `TERMINAL_STATUSES`.
 - `_decode_header(raw) -> str` — RFC 2047 header decode.
 - `_extract_text(msg) -> str` — message body as plain text (prefer `text/plain`, else strip HTML).
@@ -2182,6 +2217,31 @@ handler so a socket stall partway through the scan (or the server dropping the
 connection) exits `2` with an `ERROR:` line rather than a traceback. That run's
 progress is dropped — matches and processed ids are written only once the scan
 completes — so the next scan redoes it.
+
+---
+
+## `scripts/mail_archive.py`
+
+**Role.** Library (no CLI) that moves mail next-role has finished with out of
+INBOX. Called at the end of `linkedin_fetch.fetch_via_imap` and
+`inbox_scan.scan_via_imap`, always after their own state is saved. Uses only the
+server's atomic `MOVE`, never COPY + delete, which on Gmail can trash mail
+depending on account settings. Read state is unchanged. Works by UID, since
+sequence numbers shift as messages leave.
+
+| Name | Purpose |
+|---|---|
+| `LINKEDIN_ARCHIVE_FOLDER` / `RESPONSE_ARCHIVE_FOLDER` | `next-role/LinkedIn Archive` / `next-role/Response Archive`. Renaming one leaves mail already archived in the old folder. |
+| `ARCHIVE_BATCH_SIZE` | `100` — messages per header `FETCH` / `MOVE`. |
+| `_UID_RE` | Pulls the UID out of a `FETCH` response line. |
+
+- `quote(value) -> str` — IMAP quoted string.
+- `select_folder(M, folder, readonly=True) -> bool` — select; False if the folder doesn't exist.
+- `_ensure_folder(M, folder)` — create + subscribe if missing.
+- `_search_uids(M, *criteria) -> list[bytes]` — UID search; raises on failure.
+- `_move_uids(M, uids, folder) -> int` — batched `UID MOVE` from INBOX; raises `imaplib.IMAP4.error` if the server lacks `MOVE` or refuses.
+- `archive_alerts(M, senders, harvested) -> int` — moves INBOX alerts whose Message-ID is in `harvested`. Not bounded by the fetch window; unharvested alerts stay.
+- `archive_responses(M, message_ids) -> int` — moves the INBOX messages with these Message-IDs; ids no longer in INBOX are ignored.
 
 ---
 

@@ -462,6 +462,8 @@ the constants `MAX_ACTIVE_APPS_PER_COMPANY` and `IN_FLIGHT_STATUSES`.
 | "Hide this company right now?" predicate | `scripts/config.py:company_block_reason()` | `from config import company_block_reason` |
 | Concurrent-application limit per company | `scripts/config.py:MAX_ACTIVE_APPS_PER_COMPANY` | same import |
 | What "in-flight" means | `scripts/config.py:IN_FLIGHT_STATUSES` (frozenset) | same import |
+| Employer-stated application limit (detection) | `scripts/config.py:detect_application_limit()` | called by `inbox_scan.apply_application_limit` |
+| Employer-stated application limit (timer) | `scripts/config.py:record_company_hold()` → `data/company_holds.json`; read by `company_block_reason` | `load_json(COMPANY_HOLDS_PATH)` |
 | **Stored-inventory** ceiling per company | `scripts/config.py:MAX_ACTIVE_JOBS_PER_COMPANY` (enforced by `scan_company_overflow.py`) | a different axis — see rule 1 |
 | "Already applied to this role?" predicate | `scripts/config.py:already_applied_block_reason()` | `from config import already_applied_block_reason` |
 | Statuses that DON'T count as having applied | `scripts/config.py:DUPLICATE_CHECK_IGNORED_STATUSES` (`{"withdrawn"}`) | same import |
@@ -502,14 +504,20 @@ them is the easy mistake:
    for application: `serve.py:render_cover_letters_body` and
    `run.py:generate_cover_letters`. Adding it elsewhere breaks the model.
 
-3. **No date-based cooldown in the throttle.** A rejection / interview /
+3. **No date-based cooldown of our own in the throttle.** A rejection / interview /
    withdraw / offer flips status and/or sets `response_date` in
    `update_status.cmd_status`, which immediately frees the slot. There is no
-   time-based timer anywhere in the throttle — `company_block_reason` reads
-   only application *status*. (This is distinct from
+   time-based timer in the in-flight throttle — that rule reads only
+   application *status*. **One exception, added 2026-12-26 at the operator's
+   request:** an employer's own "Application Limit Reached" email hides that
+   company until received date + the period the email states. That is the
+   employer's policy, not a cooldown we invented. Never set a hold without a
+   stated period, never guess a default, and never use this file for a cooldown
+   of ours. It is separate from the registry because re-research rewrites
+   registry records. (This is distinct from
    `config.auto_age_application`, which *does* advance an application's own
    status on a timer — `applied`→`ghosted`→`rejected`. That's status aging,
-   not a throttle cooldown: the throttle never inspects dates, only the
+   not a throttle cooldown: the in-flight rule never inspects dates, only the
    resulting status.)
 
 4. **`ghosted` does NOT count as in-flight.** Once an application ages
