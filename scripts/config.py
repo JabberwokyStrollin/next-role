@@ -1525,10 +1525,17 @@ def compute_stack_score(jd_text: str) -> int:
 
 
 def compute_velocity_score(date_posted: str | None) -> int:
-    """Hiring velocity score based on days since posting."""
+    """
+    Hiring velocity score based on days since posting. Recomputed on every
+    call (not stored on the record) so the score decays as the job ages.
+    Returns 0 when the date is missing or malformed.
+    """
     if not date_posted:
         return 0
-    age = days_since(date_posted)
+    try:
+        age = days_since(date_posted[:10])
+    except ValueError:
+        return 0
     for threshold, score in VELOCITY_TIERS:
         if age <= threshold:
             return score
@@ -2601,7 +2608,7 @@ def composite_score(job: dict, company: dict | None) -> int:
         "stack":       (job.get("stack_match_score")     or 0),
         "domain":      (job.get("domain_fit_score")      or 0),
         "seniority":   (job.get("seniority_score")       or 0),
-        "velocity":    (job.get("hiring_velocity_score") or 0),
+        "velocity":    compute_velocity_score(job.get("date_posted")),
         "freshness":   compute_freshness_bonus(job),
         "sponsorship": (US_SPONSORSHIP_SCORE if us_role
                         else ((company or {}).get("sponsorship_score") or 0)),
@@ -2628,7 +2635,7 @@ def composite_score_pre_research(job: dict) -> int:
         "stack":     (job.get("stack_match_score")     or 0),
         "domain":    (job.get("domain_fit_score")      or 0),
         "seniority": (job.get("seniority_score")       or 0),
-        "velocity":  (job.get("hiring_velocity_score") or 0),
+        "velocity":  compute_velocity_score(job.get("date_posted")),
         "freshness": compute_freshness_bonus(job),
     }
     return sum(

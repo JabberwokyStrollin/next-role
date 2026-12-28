@@ -37,6 +37,7 @@ from config import (
     US_SPONSORSHIP_SCORE,
     composite_score,
     compute_freshness_bonus,
+    compute_velocity_score,
     derive_country,
 )
 
@@ -99,7 +100,7 @@ def _component_scores(job: dict, company: dict | None) -> dict[str, float | None
         "stack":       ("stack_match_score",      job),
         "seniority":   ("seniority_score",         job),
         "domain":      ("domain_fit_score",        job),
-        "velocity":    ("hiring_velocity_score",   job),
+        "velocity":    (None,                      None),   # computed
         "freshness":   (None,                      None),   # computed
         "sponsorship": ("sponsorship_score",       co),
         "remote":      ("remote_fit",              co),
@@ -112,6 +113,8 @@ def _component_scores(job: dict, company: dict | None) -> dict[str, float | None
     for key, comp in COMPONENTS.items():
         if key == "freshness":
             raw = compute_freshness_bonus(job)
+        elif key == "velocity":
+            raw = compute_velocity_score(job.get("date_posted"))
         elif key == "sponsorship" and us_role:
             raw = US_SPONSORSHIP_SCORE
         else:

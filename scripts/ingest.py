@@ -377,7 +377,6 @@ def ingest_job(
         "stack_match_score":    stack_score,
         "seniority_score":      scores["seniority_score"],
         "domain_fit_score":     scores["domain_fit_score"],
-        "hiring_velocity_score": velocity_score,
         "score_notes":          scores["score_notes"],
         "role_exposure":        classify_role_exposure(title, scores.get("role_exposure")),
         "cover_letter_generated": False,
