@@ -349,8 +349,11 @@ strip + word-boundary matching apply identically in both paths).
 
 #### `compute_velocity_score(date_posted: str | None) -> int`
 Walks `VELOCITY_TIERS` and returns the score for the first tier whose
-`max_days` exceeds the posting age. Returns 0 for missing dates or jobs
-older than the last tier. Native range `0..5`; `composite_score` multiplies
+`max_days` exceeds the posting age. Recomputed at scoring time by both
+composite functions and every breakdown surface (not stored), so it decays as
+the job ages; `ingest.py` calls it only to print/log the value at ingest.
+Returns 0 for missing or malformed dates and jobs older than the last tier.
+Native range `0..5`; `composite_score` multiplies
 by `COMPONENTS["velocity"].multiplier`.
 
 #### `compute_staleness(date_posted: str | None) -> str`
@@ -514,7 +517,8 @@ function powers the retroactive sweep over the existing registry.
 
 #### `composite_score(job: dict, company: dict | None) -> int`
 **The only full-composite function in the codebase.** Reads each stored
-score off the job + company dicts, applies `COMPONENTS[k].multiplier` to
+score off the job + company dicts, computes velocity and freshness live from
+the job's dates, applies `COMPONENTS[k].multiplier` to
 each, and returns the integer total. Used for apply-time ranking and
 cover-letter selection.
 
@@ -861,8 +865,7 @@ Prints `derive_country(argv[1])`. No API key required — used by
 ## `scripts/score_jd.py`
 
 **Role.** Claude judgment layer for the two scores that aren't mechanical.
-Called by `ingest.py` after stack / velocity / freshness have already been
-computed; writes `seniority_score`, `domain_fit_score`, and `score_notes`
+Called by `ingest.py` after the stack score has been computed; writes `seniority_score`, `domain_fit_score`, and `score_notes`
 back to the job record. Also runs standalone as a CLI for re-scoring a JD
 file, an existing pipeline row, or stdin — useful when the rubric changes.
 

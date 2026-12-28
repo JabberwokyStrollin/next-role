@@ -3268,14 +3268,14 @@ def job_detail_page(job_id: str) -> str:
         """
 
     # ── Score breakdown card ────────────────────────────────────────────────
-    from config import compute_freshness_bonus  # local import to match render_cl_row pattern
+    from config import compute_freshness_bonus, compute_velocity_score  # local import to match render_cl_row pattern
     sponsor_co = co_by_id.get(job.get("company_id"), {}) or {}
     NM = {k: c.native_max for k, c in COMPONENTS.items()}
     rows = [
         ("Stack",       job.get("stack_match_score") or 0,     NM["stack"]),
         ("Seniority",   job.get("seniority_score") or 0,       NM["seniority"]),
         ("Domain",      job.get("domain_fit_score") or 0,      NM["domain"]),
-        ("Velocity",    job.get("hiring_velocity_score") or 0, NM["velocity"]),
+        ("Velocity",    compute_velocity_score(job.get("date_posted")), NM["velocity"]),
         ("Freshness",   compute_freshness_bonus(job),          NM["freshness"]),
         ("Sponsorship", sponsor_co.get("sponsorship_score") or 0, NM["sponsorship"]),
         ("Remote fit",  sponsor_co.get("remote_fit") or 0,     NM["remote"]),
@@ -5454,12 +5454,12 @@ def render_cl_row(job: dict, co_by_id: dict | None = None,
     # full composite via composite_score(). Pre-research composite is shown
     # alongside for transparency — and is the only meaningful score when
     # the company is a stub.
-    from config import compute_freshness_bonus  # local import to avoid cycle at top
+    from config import compute_freshness_bonus, compute_velocity_score  # local import to avoid cycle at top
     sponsor_co = company_rec or {}
     stack_s     = job.get("stack_match_score")        or 0
     seniority   = job.get("seniority_score")          or 0
     domain      = job.get("domain_fit_score")         or 0
-    velocity    = job.get("hiring_velocity_score")    or 0
+    velocity    = compute_velocity_score(job.get("date_posted"))
     freshness   = compute_freshness_bonus(job)
     sponsorship = sponsor_co.get("sponsorship_score") or 0
     remote      = sponsor_co.get("remote_fit")        or 0

@@ -16,6 +16,7 @@ from config import (
     COMPONENTS,
     COMPOSITE_MAX,
     compute_freshness_bonus,
+    compute_velocity_score,
     load_json,
     today,
     composite_score,
@@ -154,7 +155,7 @@ def main():
         print(f"     Stack:      {job.get('stack_match_score')     or 0:>3}/{NM['stack']}")
         print(f"     Seniority:  {job.get('seniority_score')       or 0:>3}/{NM['seniority']}")
         print(f"     Domain:     {job.get('domain_fit_score')      or 0:>3}/{NM['domain']}")
-        print(f"     Velocity:   {job.get('hiring_velocity_score') or 0:>3}/{NM['velocity']}")
+        print(f"     Velocity:   {compute_velocity_score(job.get('date_posted')):>3}/{NM['velocity']}")
         print(f"     Freshness:  {compute_freshness_bonus(job)         :>3}/{NM['freshness']}")
         print(f"     Sponsorship:{(company.get('sponsorship_score') if company else 0) or 0:>3}/{NM['sponsorship']}")
         print(f"     Remote fit: {(company.get('remote_fit')        if company else 0) or 0:>3}/{NM['remote']}")

@@ -106,7 +106,7 @@ status transitions, and the `/today` apply queue all read from this file.
 | `stack_match_score` | int 0-35 | ✅ | From `config.compute_stack_score`. Native max = `STACK_SCORE_MAX` (35). |
 | `seniority_score` | int 0-25 | ✅ | From `score_jd` after the title-bucket cap. Native max 25. |
 | `domain_fit_score` | int 0-20 | ✅ | From `score_jd`. Native max 20. |
-| `hiring_velocity_score` | int 0-5 | ✅ | From `config.compute_velocity_score`. Native max 5. |
+| `hiring_velocity_score` | int 0-5 | legacy | **No longer written or read.** Ingest-time snapshot on older rows only; velocity is now computed from `date_posted` at scoring time by `config.compute_velocity_score`. |
 | `score_notes` | string | ✅ | One- to three-sentence Claude rationale for seniority + domain. |
 | `role_exposure` | enum | ✅ | Gov/defense screen role classification: `insulated`, `ambiguous`, `exposed`. Resolved at ingest by `config.classify_role_exposure(title, claude_judgment)` — deterministic title rules (SA / professional services / support, etc.) over `score_jd`'s JD-level read. Defaults `insulated`. |
 | `seniority_raw` | int 0-25 | optional | Pre-cap value (only present when `apply_title_cap` reduced the score). Audit trail. |
@@ -150,7 +150,6 @@ status transitions, and the `/today` apply queue all read from this file.
   "stack_match_score": 21,
   "seniority_score": 15,
   "domain_fit_score": 18,
-  "hiring_velocity_score": 0,
   "score_notes": "This Senior role (capped at 15) focuses heavily on real-time streaming...",
   "cover_letter_generated": true,
   "cover_letter_version": 1,
